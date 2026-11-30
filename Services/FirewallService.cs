@@ -22,6 +22,114 @@ namespace Yaromir_Firewall_FINAL1
         private const string RuleBlockInternetV4 = "YFW_Block_Internet_v4";
         private const string RuleBlockInternetV6 = "YFW_Block_Internet_v6";
 
+        /// <summary>
+        /// Служебное правило: собственный исходящий трафик приложения (проверка лицензий,
+        /// диагностика сервера). Создаётся раньше остальных, чтобы активация промокода
+        /// работала и до, и после применения строгих профилей (требование 9).
+        /// </summary>
+        private const string RuleAllowSelfOut = "YFW_Allow_Self_Out";
+
+        private int _selfRuleCreated;   // 0 = ещё не создано, 1 = создано/создаётся
+
+        /// <summary>Полный путь к собственному .exe (для правил и для защиты от само-блокировки).</summary>
+        public static string OwnExecutablePath { get; } = ResolveOwnPath();
+
+        /// <summary>Имя собственного .exe, например "Yaromir_Firewall_FINAL1.exe".</summary>
+        public static string OwnExecutableName { get; } =
+            string.IsNullOrEmpty(OwnExecutablePath) ? "" : Path.GetFileName(OwnExecutablePath);
+
+        private static string ResolveOwnPath()
+        {
+            try
+            {
+                using var self = Process.GetCurrentProcess();
+                return self.MainModule?.FileName ?? "";
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("Определение собственного пути .exe", ex);
+                return "";
+            }
+        }
+
+        /// <summary>
+        /// Та ли это программа, что и мы сами. Нужно в двух местах:
+        /// NetworkMonitor не должен спрашивать пользователя о наших же запросах,
+        /// а BlockProgram — блокировать сам себя.
+        /// </summary>
+        public static bool IsOwnExecutable(string? exeName)
+        {
+            if (string.IsNullOrWhiteSpace(exeName))
+                return false;
+
+            string name = Path.GetFileName(exeName.Trim());
+
+            if (!string.IsNullOrEmpty(OwnExecutableName) &&
+                string.Equals(name, OwnExecutableName, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            // Имя процесса без расширения — на случай, если .exe переименован при установке
+            try
+            {
+                using var self = Process.GetCurrentProcess();
+                return string.Equals(Path.GetFileNameWithoutExtension(name), self.ProcessName,
+                                     StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Гарантирует наличие служебного правила для собственного трафика.
+        /// Идемпотентно и дёшего: после первого успешного создания повторных обращений к netsh нет.
+        /// </summary>
+        public async Task EnsureSelfAllowRuleAsync()
+        {
+            if (Interlocked.CompareExchange(ref _selfRuleCreated, 1, 0) != 0)
+                return;   // уже создано или создаётся прямо сейчас
+
+            string path = OwnExecutablePath;
+            if (string.IsNullOrEmpty(path))
+            {
+                Interlocked.Exchange(ref _selfRuleCreated, 0);
+                AppLog.Warn("Собственный путь не определён — служебное правило не создано.");
+                return;
+            }
+
+            try
+            {
+                // delete — терпимо (правила может ещё не быть), add — строго:
+                // нам важно знать, действительно ли разрешение появилось.
+                await NetshRunner.RunAsync(new[]
+                {
+                    $"advfirewall firewall delete rule name=\"{RuleAllowSelfOut}\""
+                }, "подчистка служебного правила", tolerateFailure: true).ConfigureAwait(false);
+
+                var result = await NetshRunner.RunAsync(new[]
+                {
+                    $"advfirewall firewall add rule name=\"{RuleAllowSelfOut}\" dir=out action=allow program=\"{path}\""
+                }, "служебное разрешение собственного трафика").ConfigureAwait(false);
+
+                if (result.Ok)
+                {
+                    _appliedRules[RuleAllowSelfOut] = 0;
+                    Log($"[+] Служебное правило {RuleAllowSelfOut} создано для {path}.");
+                }
+                else
+                {
+                    Interlocked.Exchange(ref _selfRuleCreated, 0);   // разрешаем повторить позже
+                    Log($"[!] Служебное правило создать не удалось: {result.FailText}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _selfRuleCreated, 0);
+                Log($"[!] Ошибка создания служебного правила: {ex.Message}");
+            }
+        }
+
         // Правила старых версий — удаляются при старте (миграция).
         private static readonly string[] LegacyRules =
         {
@@ -273,6 +381,21 @@ namespace Yaromir_Firewall_FINAL1
         /// </summary>
         public async Task<NetshResult> BlockProgramAsync(string exeName, bool killRunning)
         {
+            // Нельзя заблокировать самих себя: приложение перестанет проверять лицензии
+            // и управлять правилами. В Windows Firewall block всегда приоритетнее allow,
+            // поэтому служебное правило YFW_Allow_Self_Out от такой блокировки не спасло бы —
+            // единственный надёжный способ не дать себе выстрелить в ногу — отказать сразу.
+            if (IsOwnExecutable(exeName))
+            {
+                Log($"[!] Отказ: попытка заблокировать само приложение ({exeName}).");
+                return new NetshResult
+                {
+                    ExitCode = -20,
+                    Error = "Нельзя заблокировать Yaromir Firewall: приложение перестанет работать",
+                    Label = "само-блокировка"
+                };
+            }
+
             var settings = SettingsManager.Instance;
 
             // Все обращения к спискам — через потокобезопасные методы SettingsManager:

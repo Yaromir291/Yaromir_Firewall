@@ -1,0 +1,11 @@
+{
+  "base_url": "https://promo-api.yaromir-firewall.workers.dev",
+  "activate_path": "/api/v1/promo/activate",
+  "status_path": "/api/v1/promo/status",
+  "app_id": "my-firewall",
+  "timeout_ms": 12000,
+  "retry_count": 4,
+  "retry_delay_ms": 800,
+  "revalidate_interval_hours": 24,
+  "offline_grace_hours": 72
+}

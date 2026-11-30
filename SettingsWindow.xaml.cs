@@ -18,16 +18,9 @@ namespace Yaromir_Firewall_FINAL1
 
             var settings = SettingsManager.Instance;
 
+            // Список тем и выбор текущей теперь делает LoadThemeComboBoxItems —
+            // раньше выбор дублировался здесь отдельным циклом.
             LoadThemeComboBoxItems();
-
-            foreach (ComboBoxItem item in ThemeComboBox.Items)
-            {
-                if (int.TryParse(item.Tag?.ToString(), out int tagValue) && tagValue == settings.Theme)
-                {
-                    ThemeComboBox.SelectedItem = item;
-                    break;
-                }
-            }
 
             foreach (ComboBoxItem item in LanguageComboBox.Items)
             {
@@ -43,6 +36,20 @@ namespace Yaromir_Firewall_FINAL1
 
             RefreshProgramsList();
             RefreshLocalization();
+
+            // Пока окно открыто, лицензия может измениться сама: фоновая проверка,
+            // выход компьютера из сна, истечение offline-grace. Список тем и строка
+            // состояния должны за этим успевать.
+            LicenseManager.Instance.Changed += OnLicenseChanged;
+            Closed += SettingsWindow_Closed;
+        }
+
+        private void SettingsWindow_Closed(object? sender, EventArgs e)
+        {
+            // Иначе каждое открытое-закрытое окно настроек оставляло бы в LicenseManager
+            // ещё один обработчик, который держит ссылку на закрытое окно.
+            Localization.LanguageChanged -= OnLanguageChanged;
+            LicenseManager.Instance.Changed -= OnLicenseChanged;
         }
 
         private void OnLanguageChanged()
@@ -55,42 +62,43 @@ namespace Yaromir_Firewall_FINAL1
         }
 
         /// <summary>
-        /// Загружает темы в ComboBox с учётом достижений:
-        /// - 0: Light, 1: Dark, 2: System, 3: Neon — доступны всегда
-        /// - 4: Gold — только если had_version_1_0 == true
-        /// - 5: Silver — только если had_version_2_0 == true
+        /// Загружает темы в ComboBox и выбирает сохранённую.
+        ///
+        /// Источник правды один — ThemeCatalog: базовые темы + разблокированные
+        /// достижениями + выданные действующей лицензией. Раньше список хардкодился
+        /// здесь отдельно от MainWindow и SettingsManager, и три копии уже начали
+        /// расходиться (лицензионные Gold/Silver это окно просто не показывало бы).
         /// </summary>
         private void LoadThemeComboBoxItems()
         {
             ThemeComboBox.Items.Clear();
 
-            ThemeComboBox.Items.Add(new ComboBoxItem { Tag = "0" }); // Light
-            ThemeComboBox.Items.Add(new ComboBoxItem { Tag = "1" }); // Dark
-            ThemeComboBox.Items.Add(new ComboBoxItem { Tag = "2" }); // System
-            ThemeComboBox.Items.Add(new ComboBoxItem { Tag = "3" }); // Neon
-
-            if (AchievementFlags.Get(AchievementFlags.Version1_0))
-                ThemeComboBox.Items.Add(new ComboBoxItem { Tag = "4" }); // Gold
-
-            if (AchievementFlags.Get(AchievementFlags.Version2_0))
-                ThemeComboBox.Items.Add(new ComboBoxItem { Tag = "5" }); // Silver
+            foreach (int themeId in ThemeCatalog.GetAvailableThemes(LicenseManager.Instance.GrantedThemeIds))
+                ThemeComboBox.Items.Add(new ComboBoxItem { Tag = themeId.ToString() });
 
             RefreshComboBoxItems();
+
+            int current = SettingsManager.Instance.Theme;
+            ThemeComboBox.SelectedItem = null;
+
+            foreach (ComboBoxItem item in ThemeComboBox.Items)
+            {
+                if (int.TryParse(item.Tag?.ToString(), out int tagValue) && tagValue == current)
+                {
+                    ThemeComboBox.SelectedItem = item;
+                    break;
+                }
+            }
         }
 
         private void RefreshComboBoxItems()
         {
             foreach (ComboBoxItem item in ThemeComboBox.Items)
             {
-                switch (item.Tag?.ToString())
-                {
-                    case "0": item.Content = Localization.T("ThemeLight"); break;
-                    case "1": item.Content = Localization.T("ThemeDark"); break;
-                    case "2": item.Content = Localization.T("ThemeSystem"); break;
-                    case "3": item.Content = Localization.T("ThemeNeon"); break;
-                    case "4": item.Content = Localization.T("ThemeGold"); break;
-                    case "5": item.Content = Localization.T("ThemeSilver"); break;
-                }
+                if (int.TryParse(item.Tag?.ToString(), out int themeId))
+                    item.Content = Localization.T(ThemeCatalog.DisplayNameKey(themeId));
+                else
+                    item.Content = item.Tag?.ToString();
             }
 
             if (LanguageComboBox.Items.Count >= 2)
@@ -122,6 +130,161 @@ namespace Yaromir_Firewall_FINAL1
             OpenLogButton.Content = Localization.T("OpenLog");
             NewProgramTextBox.ToolTip = Localization.T("NewProgramTooltip");
             PortTextBox.ToolTip = Localization.T("PortTooltip");
+
+            PromoTitle.Text = Localization.T("PromoSectionTitle");
+            PromoCodeLabel.Text = Localization.T("PromoCodeLabel");
+            PromoCodeTextBox.ToolTip = Localization.T("PromoCodeTooltip");
+            PromoActivateButton.Content = Localization.T("PromoActivate");
+            PromoDeviceIdLabel.Text = Localization.T("PromoDeviceIdLabel");
+            DeviceIdTextBox.ToolTip = Localization.T("PromoDeviceIdTooltip");
+            CopyDeviceIdButton.Content = Localization.T("Copy");
+            TransferCodeButton.Content = Localization.T("PromoTransfer");
+
+            // Состояние лицензии и последний ответ — тоже строки из таблицы,
+            // поэтому при смене языка их надо перерисовать.
+            RefreshPromoSection();
+        }
+
+        // ===== Промокоды и лицензия на темы =====
+
+        /// <summary>Запрос на активацию уже выполняется — не даём нажать кнопку второй раз.</summary>
+        private bool _promoBusy;
+
+        /// <summary>
+        /// Ключ последней показанной строки результата. Храним ключ, а не текст,
+        /// чтобы при смене языка сообщение перевелось, а не осталось старым.
+        /// </summary>
+        private string? _lastPromoMessageKey;
+
+        private void OnLicenseChanged()
+        {
+            // Событие приходит из фонового таймера/потока проверки — в UI только через Dispatcher.
+            Dispatcher.Invoke(() =>
+            {
+                LoadThemeComboBoxItems();
+                RefreshPromoSection();
+            });
+        }
+
+        /// <summary>
+        /// Перерисовывает блок промокодов по текущему снимку лицензии.
+        /// Все строки берутся из таблицы локализации по ключу: ни сырой error-строки
+        /// сервера, ни HTTP-кода на экране не появляется (требования 3 и 10).
+        /// </summary>
+        private void RefreshPromoSection()
+        {
+            var snapshot = LicenseManager.Instance.Snapshot;
+
+            string state = Localization.T(snapshot.StatusLineKey);
+
+            if (snapshot.LastVerifiedUtc.HasValue)
+                state += " " + Localization.T("PromoLastVerified", LicenseStore.FormatUtc(snapshot.LastVerifiedUtc.Value));
+
+            if (snapshot.ExpiresAt.HasValue)
+                state += " " + Localization.T("PromoExpiresAt", LicenseStore.FormatUtc(snapshot.ExpiresAt.Value));
+
+            if (snapshot.Status == LicenseStatus.ActiveWithinGrace && snapshot.GraceHoursLeft.HasValue)
+                state += " " + Localization.T("PromoGraceLeft", (int)Math.Round(snapshot.GraceHoursLeft.Value));
+
+            PromoStateText.Text = state;
+
+            // Код устройства показываем всегда: он нужен и для активации, и для переноса.
+            try
+            {
+                DeviceIdTextBox.Text = LicenseManager.Instance.DeviceId;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("Не удалось показать код устройства в настройках", ex);
+                DeviceIdTextBox.Text = string.Empty;
+            }
+
+            // Вводить новый код имеет смысл, пока лицензии нет или она недействительна.
+            bool canEnterCode = snapshot.Status != LicenseStatus.Active
+                && snapshot.Status != LicenseStatus.ActiveWithinGrace;
+
+            PromoCodeTextBox.IsEnabled = canEnterCode && !_promoBusy;
+            PromoActivateButton.IsEnabled = canEnterCode && !_promoBusy;
+
+            PromoResultText.Text = _lastPromoMessageKey != null
+                ? Localization.T(_lastPromoMessageKey)
+                : string.Empty;
+        }
+
+        private async void PromoActivate_Click(object sender, RoutedEventArgs e)
+        {
+            if (_promoBusy) return;
+
+            var manager = LicenseManager.Instance;
+
+            _promoBusy = true;
+            _lastPromoMessageKey = "PromoBusy";
+            RefreshPromoSection();
+
+            ActivationResult result;
+            try
+            {
+                // Внутри: маска кода в лог (только последние 4 символа), ретраи,
+                // сохранение лицензии в DPAPI-контейнер. Промокод не сохраняется.
+                result = await manager.ActivateAsync(PromoCodeTextBox.Text);
+            }
+            catch (Exception ex)
+            {
+                // ActivateAsync сам перехватывает сетевые сбои; сюда долетает только
+                // нечто совсем неожиданное. Показываем нейтральный текст, детали — в лог.
+                AppLog.Error("Сбой при активации промокода", ex);
+                result = ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric");
+            }
+            finally
+            {
+                _promoBusy = false;
+            }
+
+            _lastPromoMessageKey = result.MessageKey;
+
+            if (result.Kind == ActivationResultKind.Success ||
+                result.Kind == ActivationResultKind.AlreadyActivated)
+            {
+                // Промокод после успешной активации не нужен и не хранится (требование 2):
+                // стираем его и из поля ввода, чтобы не остался в памяти окна и в скриншотах.
+                PromoCodeTextBox.Clear();
+                LoadThemeComboBoxItems();
+            }
+
+            RefreshPromoSection();
+        }
+
+        private void CopyDeviceId_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(DeviceIdTextBox.Text))
+                    Clipboard.SetText(DeviceIdTextBox.Text);
+
+                _lastPromoMessageKey = "PromoDeviceIdCopied";
+            }
+            catch (Exception ex)
+            {
+                // Буфер обмена бывает занят другим процессом — ронять окно из-за этого не стоит.
+                AppLog.Error("Не удалось скопировать код устройства в буфер обмена", ex);
+                _lastPromoMessageKey = "PromoErrGeneric";
+            }
+
+            RefreshPromoSection();
+        }
+
+        private void TransferCode_Click(object sender, RoutedEventArgs e)
+        {
+            // Требование 11: перенос лицензии на новое устройство НЕ реализуем.
+            // Заглушка честно говорит, что функции пока нет, и подсказывает сохранить
+            // код устройства — он и есть основа будущего переноса.
+            AppLog.Info("Пользователь нажал «Ввести код переноса» — функция ещё не реализована.");
+
+            MessageBox.Show(
+                Localization.T("PromoTransferNotImplemented"),
+                Localization.T("Information"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
         }
 
         private void RefreshProgramsList()

@@ -155,9 +155,16 @@ namespace Yaromir_Firewall_FINAL1
 
                 LastVersion = CurrentVersion;
 
-                // Если сохранённая тема недоступна — сбрасываем на системную
-                if (Theme == 4 && !AchievementFlags.Get(AchievementFlags.Version1_0)) Theme = 2;
-                if (Theme == 5 && !AchievementFlags.Get(AchievementFlags.Version2_0)) Theme = 2;
+                // Если сохранённая тема недоступна — сбрасываем на системную.
+                // Проверка учитывает и достижения, и темы из действующей лицензии
+                // (раньше здесь были захардкожены только две темы из достижений,
+                // и лицензионная Gold/Silver сбрасывалась бы при каждом запуске).
+                int sanitized = ThemeCatalog.Sanitize(Theme);
+                if (sanitized != Theme)
+                {
+                    AppLog.Info($"Тема {Theme} сейчас недоступна — переключаемся на системную ({sanitized}).");
+                    Theme = sanitized;
+                }
 
                 lock (_gate)
                 {

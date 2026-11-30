@@ -88,6 +88,11 @@ namespace Yaromir_Firewall_FINAL1
                 {
                     if (c.ProcessName == "Unknown" || c.Pid <= 4) continue;
 
+                    // Собственные запросы приложения (проверка лицензий, /health) не должны
+                    // порождать диалог «разрешить подключение?» — иначе приложение спрашивало бы
+                    // разрешение у самого себя при каждой проверке статуса.
+                    if (FirewallService.IsOwnExecutable(c.ProcessName)) continue;
+
                     string exeName = c.ProcessName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
                         ? c.ProcessName : c.ProcessName + ".exe";
 
