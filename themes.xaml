@@ -50,15 +50,4 @@
         <SolidColorBrush x:Key="StatusBrush" Color="#C0C0C0"/>
     </ResourceDictionary>
 
-    <!-- НОВОГОДНЯЯ ТЕМА (премиум: выдаётся промокодом, сервер присылает «New year») -->
-    <ResourceDictionary x:Key="NewYearTheme">
-        <SolidColorBrush x:Key="BackgroundBrush" Color="#2B1710"/>
-        <ImageBrush x:Key="BackgroundImage" ImageSource="Resources/bg_newyear.png" Stretch="UniformToFill"/>
-        <SolidColorBrush x:Key="ForegroundBrush" Color="#FFF1DC"/>
-        <SolidColorBrush x:Key="ButtonBackground" Color="#4A2A1C"/>
-        <SolidColorBrush x:Key="ButtonHover" Color="#6B3D28"/>
-        <SolidColorBrush x:Key="BorderBrush" Color="#E4B363"/>
-        <SolidColorBrush x:Key="StatusBrush" Color="#FFD9A0"/>
-    </ResourceDictionary>
-
 </ResourceDictionary>

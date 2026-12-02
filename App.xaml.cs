@@ -102,25 +102,6 @@ namespace Yaromir_Firewall_FINAL1
             FirewallService.Instance.Start();
             NetworkMonitor.Instance.Start();
 
-            // Требование 9: наши же запросы к серверу лицензий должны проходить сквозь
-            // наши же фильтры. Поэтому сначала ставим служебное правило разрешения для
-            // собственного .exe (идемпотентно), и только потом — первую проверку статуса.
-            // Всё в фоне: netsh и чтение DPAPI-контейнера не должны тормозить показ окна.
-            System.Threading.Tasks.Task.Run(async () =>
-            {
-                try
-                {
-                    await FirewallService.Instance.EnsureSelfAllowRuleAsync();
-                }
-                catch (Exception ex) { AppLog.Error("Служебное правило для своих запросов", ex); }
-
-                try
-                {
-                    await LicenseManager.Instance.InitializeAsync();
-                }
-                catch (Exception ex) { AppLog.Error("Инициализация лицензий", ex); }
-            });
-
             AppLog.Ok($"Запуск Yaromir Firewall {SettingsManager.Instance.LastVersion}.");
         }
 
@@ -137,13 +118,6 @@ namespace Yaromir_Firewall_FINAL1
             // Порядок важен: сначала снимаем правила (пока процесс ещё жив и у нас есть
             // права администратора), потом гасим трей. Если исключение в одном шаге
             // прервёт остальные, пользователь останется с заблокированным интернетом.
-            // Первым делом гасим лицензии: снимаем таймер периодической проверки,
-            // отписываемся от событий питания и освобождаем общий HttpClient.
-            // Иначе проверка статуса может стартовать в момент, когда правила firewall
-            // уже сняты, а процесс завершается.
-            try { LicenseManager.Instance.Shutdown(); }
-            catch (Exception ex) { AppLog.Error("Остановка проверки лицензий", ex); }
-
             try { NetworkMonitor.Instance.Stop(); }
             catch (Exception ex) { AppLog.Error("Остановка мониторинга", ex); }
 
