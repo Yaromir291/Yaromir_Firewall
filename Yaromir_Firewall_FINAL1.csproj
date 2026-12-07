@@ -14,14 +14,12 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <GenerateResourceUsePreserializedResources>false</GenerateResourceUsePreserializedResources>
 
-    <!-- Единый источник правды о версии.
-         БЫЛО: версия нигде не задавалась, и .exe в свойствах показывал 1.0.0.0,
-         хотя продукт — 2.0. Это же значение читает SettingsManager.CurrentVersion,
-         а позже его будет сравнивать автообновление. -->
-    <Version>2.0.0</Version>
-    <AssemblyVersion>2.0.0.0</AssemblyVersion>
-    <FileVersion>2.0.0.0</FileVersion>
-    <InformationalVersion>2.0.0</InformationalVersion>
+    <!-- Единый источник правды о версии. Это значение читает
+         SettingsManager.CurrentVersion для окна «О программе». -->
+    <Version>2.2.0</Version>
+    <AssemblyVersion>2.2.0.0</AssemblyVersion>
+    <FileVersion>2.2.0.0</FileVersion>
+    <InformationalVersion>2.2.0</InformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -142,6 +140,7 @@
     <Compile Include="Services\Promo\PromoApiClient.cs" />
     <Compile Include="Services\Promo\ThemeCatalog.cs" />
     <Compile Include="Services\Promo\LicenseManager.cs" />
+    <Compile Include="UpdateManager.cs" />
     <Compile Include="Models\ConnectionInfo.cs" />
     <Compile Include="Models\ProgramPortRule.cs" />
     <Compile Include="AssemblyInfo.cs" />

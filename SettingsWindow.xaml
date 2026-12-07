@@ -76,6 +76,11 @@
                  Сырые error-строки сервера сюда не попадают, только ключи локализации. -->
             <TextBlock x:Name="PromoTitle" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,0,0,8"/>
             <TextBlock x:Name="PromoStateText" FontSize="13" Margin="0,0,0,10" TextWrapping="Wrap"/>
+            <ListBox x:Name="PromoLicensesList" Height="110" Margin="0,0,0,8"
+                     Background="{DynamicResource BackgroundBrush}"
+                     Foreground="{DynamicResource ForegroundBrush}"/>
+            <Button x:Name="CheckLicensesButton" Width="170" Height="28" HorizontalAlignment="Left"
+                    Margin="0,0,0,10" Click="CheckLicenses_Click"/>
 
             <TextBlock x:Name="PromoCodeLabel" FontSize="14" Margin="0,0,0,5"/>
             <StackPanel Orientation="Horizontal" Margin="0,0,0,5">
@@ -99,7 +104,7 @@
 
             <!-- Требование 11: перенос лицензии НЕ реализуем, оставляем только заглушку. -->
             <Button x:Name="TransferCodeButton" Width="200" Height="28" HorizontalAlignment="Left"
-                    Margin="0,0,0,15" Click="TransferCode_Click"/>
+                    Margin="0,0,0,15" Visibility="Collapsed" Click="TransferCode_Click"/>
 
             <Separator Margin="0,0,0,15"/>
 

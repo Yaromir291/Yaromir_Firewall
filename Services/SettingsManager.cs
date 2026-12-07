@@ -113,12 +113,10 @@ namespace Yaromir_Firewall_FINAL1
 
         /// <summary>
         /// 🔑 Версия текущего билда. Берётся из метаданных сборки (свойство &lt;Version&gt;
-        /// в .csproj), а НЕ прописывается руками: при const-строке компилятор считал
-        /// сравнение с "1.0.0" заведомо ложным и выдавал warning CS0162, а главное —
-        /// версию легко было забыть обновить, и она разъезжалась с настоящей.
+        /// в .csproj), а НЕ прописывается руками. Формат для UI — major.minor.
         /// </summary>
         public static readonly string CurrentVersion =
-            (System.Reflection.Assembly.GetExecutingAssembly().GetName().Version ?? new Version(2, 0, 0)).ToString(3);
+            (System.Reflection.Assembly.GetExecutingAssembly().GetName().Version ?? new Version(2, 2, 0)).ToString(3);
 
         public void Load()
         {

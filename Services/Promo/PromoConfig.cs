@@ -100,6 +100,13 @@ namespace Yaromir_Firewall_FINAL1
                     {
                         cfg.Source = path;
                         cfg.Normalize();
+#if !DEBUG
+                        if (!string.Equals(cfg.BaseUrl, DefaultBaseUrl, StringComparison.OrdinalIgnoreCase))
+                        {
+                            AppLog.Warn($"В релизе обнаружен переопределённый base_url в {path}; используется зашитый адрес.");
+                            cfg.BaseUrl = DefaultBaseUrl;
+                        }
+#endif
                         AppLog.Info($"Конфиг промокодов загружен из {path} (хост: {cfg.Host})");
                         return cfg;
                     }

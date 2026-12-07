@@ -106,20 +106,23 @@ namespace Yaromir_Firewall_FINAL1
             // наши же фильтры. Поэтому сначала ставим служебное правило разрешения для
             // собственного .exe (идемпотентно), и только потом — первую проверку статуса.
             // Всё в фоне: netsh и чтение DPAPI-контейнера не должны тормозить показ окна.
-            System.Threading.Tasks.Task.Run(async () =>
+            try
             {
-                try
-                {
-                    await FirewallService.Instance.EnsureSelfAllowRuleAsync();
-                }
-                catch (Exception ex) { AppLog.Error("Служебное правило для своих запросов", ex); }
+                // MainWindow создаётся только после стартовой /status-проверки:
+                // лицензированные темы не применяются до подтверждения сервера
+                // или расчёта offline-grace.
+                LicenseManager.Instance.InitializeAsync().GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("Инициализация лицензий", ex);
+            }
 
-                try
-                {
-                    await LicenseManager.Instance.InitializeAsync();
-                }
-                catch (Exception ex) { AppLog.Error("Инициализация лицензий", ex); }
-            });
+            MainWindow = new MainWindow();
+            MainWindow.Show();
+
+            // Проверка GitHub-релиза не должна задерживать запуск интерфейса.
+            _ = new UpdateManager().CheckAndInstallUpdate();
 
             AppLog.Ok($"Запуск Yaromir Firewall {SettingsManager.Instance.LastVersion}.");
         }

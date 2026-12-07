@@ -1,787 +1,290 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Yaromir_Firewall_FINAL1
 {
-    /// <summary>Состояние лицензии так, как его видит пользователь и логика тем.</summary>
-    public enum LicenseStatus
+    public enum LicenseStatus { NotActivated, Active, ActiveWithinGrace, GraceExhausted, Expired, Revoked, NotFound, ClientError }
+
+    public sealed class LicenseRow
     {
-        /// <summary>Код никогда не вводили (или контейнер отсутствует).</summary>
-        NotActivated,
-
-        /// <summary>Лицензия действует, проверка на сервере успешна, grace не исчерпан.</summary>
-        Active,
-
-        /// <summary>
-        /// Лицензия действует по кэшу, но последняя проверка была неудачной/давней —
-        /// всё ещё в пределах offline_grace_hours, темы включены.
-        /// </summary>
-        ActiveWithinGrace,
-
-        /// <summary>offline_grace_hours исчерпан: темы отключены до успешной проверки.</summary>
-        GraceExhausted,
-
-        /// <summary>Срок действия истёк (expires_at в прошлом или сервер ответил expired).</summary>
-        Expired,
-
-        /// <summary>Сервер отозвал активацию (403 revoked).</summary>
-        Revoked,
-
-        /// <summary>Сервер не знает такой активации (404 not_found).</summary>
-        NotFound,
-
-        /// <summary>Запрос не удался по вине клиента/конфигурации (400, не-https base_url).</summary>
-        ClientError
+        public string CodeSuffix { get; init; } = "----";
+        public string Themes { get; init; } = "—";
+        public string StateKey { get; init; } = "PromoStateNotActivated";
+        public string LastVerified { get; init; } = "—";
     }
 
-    /// <summary>Неизменяемый снимок состояния — то, что читает UI.</summary>
     public sealed class LicenseSnapshot
     {
         public LicenseStatus Status { get; init; } = LicenseStatus.NotActivated;
-
-        /// <summary>Темы, которые РАЗРЕШЕНО включить прямо сейчас (id приложения).</summary>
         public IReadOnlyList<int> ThemeIds { get; init; } = Array.Empty<int>();
-
-        /// <summary>Строковые идентификаторы тем из ответа сервера (как пришли).</summary>
         public IReadOnlyList<string> ServerThemeIds { get; init; } = Array.Empty<string>();
-
         public DateTimeOffset? ExpiresAt { get; init; }
         public DateTimeOffset? LastVerifiedUtc { get; init; }
-
-        /// <summary>Ключ локализации одной строки с причиной (требование 4).</summary>
         public string StatusLineKey { get; init; } = "PromoStateNotActivated";
-
-        /// <summary>Замаскированный activation_id — только для показа/лога.</summary>
         public string ActivationIdMasked { get; init; } = "—";
-
-        /// <summary>Осталось часов offline-grace (null, если лицензии нет).</summary>
         public double? GraceHoursLeft { get; init; }
-
         public bool HasLicense { get; init; }
         public bool ThemesEnabled => ThemeIds.Count > 0;
+        public IReadOnlyList<LicenseRow> Rows { get; init; } = Array.Empty<LicenseRow>();
     }
 
-    public enum ActivationResultKind
-    {
-        Success,
-        AlreadyActivated,
-        EmptyCode,
-        InvalidCode,
-        ServerUnreachable,
-        RateLimited,
-        Rejected,
-        ClientError
-    }
+    public enum ActivationResultKind { Success, AlreadyActivated, EmptyCode, InvalidCode, InvalidCharacters, ServerUnreachable, RateLimited, Rejected, ClientError }
 
     public sealed class ActivationResult
     {
         public ActivationResultKind Kind { get; init; }
-
-        /// <summary>Ключ локализации для пользователя. Сырые error-строки сервера не используются.</summary>
         public string MessageKey { get; init; } = "PromoErrGeneric";
-
-        public static ActivationResult Of(ActivationResultKind kind, string messageKey) =>
-            new ActivationResult { Kind = kind, MessageKey = messageKey };
+        public double RetryAfterSeconds { get; init; }
+        public string? WarningKey { get; set; }
+        public static ActivationResult Of(ActivationResultKind kind, string key, double retryAfterSeconds = 0) =>
+            new ActivationResult { Kind = kind, MessageKey = key, RetryAfterSeconds = retryAfterSeconds };
     }
 
-    /// <summary>
-    /// Оркестратор промокодов: активация, плановые и внеплановые проверки статуса,
-    /// offline-grace и выдача темам разрешения.
-    ///
-    /// Ограничения, которые соблюдены здесь явно:
-    ///   • проверка статуса при запуске выполняется НЕ БОЛЕЕ одного раза (Interlocked-флаг);
-    ///   • одновременно выполняется не более одного обращения к серверу (single-flight);
-    ///   • между автоматическими проверками выдерживается пауза, чтобы не приближаться
-    ///     к лимиту сервера 10 запросов/10 с на IP (за общим NAT могут сидеть сотни пользователей);
-    ///   • promo-код не сохраняется ни здесь, ни где-либо ещё.
-    /// </summary>
     public sealed class LicenseManager
     {
-        private static readonly Lazy<LicenseManager> LazyInstance =
-            new Lazy<LicenseManager>(() => new LicenseManager(), LazyThreadSafetyMode.ExecutionAndPublication);
-
+        private static readonly Lazy<LicenseManager> LazyInstance = new Lazy<LicenseManager>(() => new LicenseManager(), LazyThreadSafetyMode.ExecutionAndPublication);
         public static LicenseManager Instance => LazyInstance.Value;
 
         private readonly PromoApiClient _api = PromoApiClient.Instance;
         private readonly PromoConfig _config;
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
-
-        /// <summary>
-        /// Защита чтения/записи _snapshot. Отдельный объект, а не _gate:
-        /// _gate — асинхронный мьютекс операций (WaitAsync/Release), и использовать
-        /// его ещё и как объект Monitor было бы сюрпризом для читателя кода.
-        /// </summary>
         private readonly object _snapshotLock = new object();
         private readonly Random _random = new Random();
-
         private Timer? _timer;
-        private int _startupCheckDone;                 // 0 = ещё не делали проверку при запуске
-        private DateTimeOffset _lastAutomaticCheckUtc = DateTimeOffset.MinValue;
-        private DateTimeOffset? _lastFailureUtc;
-        private string? _lastFailureKey;
+        private LicenseState? _state;
+        private LicenseSnapshot _snapshot = new LicenseSnapshot();
         private bool _initialized;
         private bool _powerHooked;
-
-        /// <summary>Минимальная пауза между АВТОМАТИЧЕСКИМИ проверками.</summary>
-        private static readonly TimeSpan MinAutomaticInterval = TimeSpan.FromMinutes(5);
-
-        /// <summary>Пауза после выхода из сна: сеть поднимается не мгновенно.</summary>
-        private static readonly TimeSpan ResumeDelay = TimeSpan.FromSeconds(10);
-
-        private LicenseSnapshot _snapshot = new LicenseSnapshot();
-        private LicenseState? _state;
+        private int _startupCheckDone;
+        private DateTimeOffset _lastAutomaticCheckUtc = DateTimeOffset.MinValue;
 
         public event Action? Changed;
+        public string DeviceId => DeviceIdentity.Get();
+        public LicenseSnapshot Snapshot { get { lock (_snapshotLock) return _snapshot; } }
+        public IReadOnlyList<int> GrantedThemeIds => Snapshot.ThemeIds;
 
-        private LicenseManager()
-        {
-            _config = _api.Config;
-        }
+        private LicenseManager() { _config = _api.Config; }
 
-        /// <summary>
-        /// Темы, разрешённые лицензией, БЕЗ обращения к серверу — только по локальному контейнеру.
-        /// Нужно на самом старте приложения (SettingsManager.Load), когда лицензия ещё не
-        /// инициализирована, а тему уже надо выбирать.
-        ///
-        /// Учитывает срок действия и offline-grace: если последняя успешная проверка была
-        /// дольше offline_grace_hours назад, темы не выдаются до успешной проверки (требование 4).
-        /// </summary>
         public static IReadOnlyList<int> GrantedThemeIdsFromDisk()
         {
             try
             {
                 var state = LicenseStore.Load();
-                var activation = state?.Activation;
-
-                if (activation == null || string.IsNullOrWhiteSpace(activation.ActivationId))
-                    return Array.Empty<int>();
-
+                if (state == null) return Array.Empty<int>();
                 var now = DateTimeOffset.UtcNow;
-
-                if (activation.ExpiresAt.HasValue && activation.ExpiresAt.Value <= now)
-                    return Array.Empty<int>();
-
-                if (activation.LastVerifiedUtc == null)
-                    return Array.Empty<int>();
-
-                var grace = TimeSpan.FromHours(PromoConfig.Shared.OfflineGraceHours);
-                if (now - activation.LastVerifiedUtc.Value > grace)
-                    return Array.Empty<int>();
-
-                return ThemeCatalog.MapServerThemes(LicenseStore.NormalizeThemes(activation.Themes));
+                var ids = new HashSet<int>();
+                foreach (var a in state.Activations)
+                {
+                    if (a.LastVerifiedUtc == null || (a.ExpiresAt.HasValue && a.ExpiresAt.Value <= now)) continue;
+                    if (now - a.LastVerifiedUtc.Value <= TimeSpan.FromHours(PromoConfig.Shared.OfflineGraceHours))
+                        foreach (var id in ThemeCatalog.MapServerThemes(a.Themes)) ids.Add(id);
+                }
+                return ids.ToList();
             }
-            catch (Exception ex)
-            {
-                AppLog.Error("Чтение лицензии с диска", ex);
-                return Array.Empty<int>();
-            }
+            catch (Exception ex) { AppLog.Error("Чтение лицензий с диска", ex); return Array.Empty<int>(); }
         }
 
-        public string DeviceId => DeviceIdentity.Get();
-
-        public LicenseSnapshot Snapshot
-        {
-            get { lock (_snapshotLock) { return _snapshot; } }
-        }
-
-        /// <summary>Темы, разрешённые лицензией прямо сейчас (для ThemeCatalog).</summary>
-        public IReadOnlyList<int> GrantedThemeIds => Snapshot.ThemeIds;
-
-        // =================================================================================
-        //  Инициализация и планировщик
-        // =================================================================================
-
-        /// <summary>
-        /// Вызывать один раз из App.OnStartup (на UI-потоке — нужна подписка на PowerModeChanged).
-        /// Не блокирует запуск приложения: все обращения к сети уходят в фон.
-        /// </summary>
         public Task InitializeAsync()
         {
-            if (_initialized)
-                return Task.CompletedTask;
-
+            if (_initialized) return Task.CompletedTask;
             _initialized = true;
-
-            AppLog.Info($"Инициализация лицензий: device=…{DeviceIdentity.Mask(DeviceId)}, " +
-                        $"grace={_config.OfflineGraceHours} ч, интервал проверки={_config.RevalidateIntervalHours} ч");
-
             _state = LicenseStore.Load();
             RecomputeSnapshot();
-
+            AppLog.Info($"Лицензии: app_id={_config.AppId}, app_version={SettingsManager.CurrentVersion}, device=…{DeviceIdentity.Mask(DeviceId)}");
             HookPowerEvents();
-
             _timer = new Timer(_ => OnPeriodicTick(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             ScheduleNextPeriodicCheck();
-
-            // Проверка статуса при запуске — ровно одна (требование «не чаще одного раза за запуск»)
             return Task.Run(async () =>
             {
-                try
-                {
-                    // Собственные запросы должны проходить через фильтры брандмауэра
-                    // независимо от профиля (требование 9).
-                    await FirewallService.Instance.EnsureSelfAllowRuleAsync().ConfigureAwait(false);
-
-                    if (Interlocked.CompareExchange(ref _startupCheckDone, 1, 0) == 0)
-                        await RevalidateAsync("startup").ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Error("Инициализация лицензий", ex);
-                }
+                await FirewallService.Instance.EnsureSelfAllowRuleAsync().ConfigureAwait(false);
+                if (Interlocked.CompareExchange(ref _startupCheckDone, 1, 0) == 0)
+                    await RevalidateAsync("startup").ConfigureAwait(false);
             });
         }
 
         private void HookPowerEvents()
         {
-            if (_powerHooked)
-                return;
-
-            try
-            {
-                Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
-                _powerHooked = true;
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Подписка на события питания", ex);
-            }
+            try { Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged; _powerHooked = true; }
+            catch (Exception ex) { AppLog.Error("Подписка на события питания", ex); }
         }
 
         private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
         {
-            if (e.Mode != Microsoft.Win32.PowerModes.Resume)
-                return;
-
-            AppLog.Info("Система вышла из сна — запланирована проверка лицензии.");
-
-            // Сеть поднимается не мгновенно, поэтому проверяем с задержкой и в фоне.
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(ResumeDelay).ConfigureAwait(false);
-                    await RevalidateAsync("resume").ConfigureAwait(false);
-                    ScheduleNextPeriodicCheck();   // таймер во сне не тикал — пересчитываем план
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Error("Проверка после выхода из сна", ex);
-                }
-            });
+            if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+            _ = Task.Run(async () => { await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false); await RevalidateAsync("resume").ConfigureAwait(false); ScheduleNextPeriodicCheck(); });
         }
 
-        private void OnPeriodicTick()
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await RevalidateAsync("periodic").ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Error("Плановая проверка лицензии", ex);
-                }
-                finally
-                {
-                    ScheduleNextPeriodicCheck();
-                }
-            });
-        }
+        private void OnPeriodicTick() => _ = Task.Run(async () => { try { await RevalidateAsync("periodic").ConfigureAwait(false); } finally { ScheduleNextPeriodicCheck(); } });
 
-        /// <summary>Следующая плановая проверка: interval ± 20 % (требование 4).</summary>
         private void ScheduleNextPeriodicCheck()
         {
-            try
-            {
-                if (_timer == null)
-                    return;
-
-                double hours = _config.RevalidateIntervalHours;
-                double jitterFactor = 1.0 + (_random.NextDouble() * 2 - 1) * 0.2;   // ±20 %
-                double effectiveHours = Math.Max(0.01, hours * jitterFactor);
-
-                var due = TimeSpan.FromHours(effectiveHours);
-                _timer.Change(due, Timeout.InfiniteTimeSpan);
-
-                AppLog.Info($"Следующая плановая проверка лицензии через {effectiveHours.ToString("0.00", CultureInfo.InvariantCulture)} ч.");
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Планирование проверки лицензии", ex);
-            }
+            if (_timer == null) return;
+            double factor = 1.0 + (_random.NextDouble() * 2 - 1) * 0.2;
+            _timer.Change(TimeSpan.FromHours(Math.Max(1, _config.RevalidateIntervalHours * factor)), Timeout.InfiniteTimeSpan);
         }
 
-        /// <summary>Освобождение ресурсов при выходе (App.OnExit).</summary>
         public void Shutdown()
         {
-            try
-            {
-                if (_powerHooked)
-                {
-                    // SystemEvents — статическое событие: без отписки окно не будет собрано сборщиком мусора
-                    Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-                    _powerHooked = false;
-                }
-
-                _timer?.Dispose();
-                _timer = null;
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Остановка LicenseManager", ex);
-            }
+            if (_powerHooked) Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            _powerHooked = false;
+            _timer?.Dispose();
+            _timer = null;
         }
-
-        // =================================================================================
-        //  Активация
-        // =================================================================================
 
         public async Task<ActivationResult> ActivateAsync(string? code)
         {
-            if (string.IsNullOrWhiteSpace(code))
-                return ActivationResult.Of(ActivationResultKind.EmptyCode, "PromoErrEmptyCode");
-
-            string raw = code.Trim();
-
-            if (!await _gate.WaitAsync(0).ConfigureAwait(false))
-                return ActivationResult.Of(ActivationResultKind.Rejected, "PromoErrBusy");
+            if (string.IsNullOrWhiteSpace(code)) return ActivationResult.Of(ActivationResultKind.EmptyCode, "PromoErrEmptyCode");
+            string raw = code.Trim().ToUpperInvariant();
+            char[] separators = { '\u002D', '\u2013', '\u2014', '\u2212', ' ', '\t', '\u00A0', '\u202F', '\u200B', '\u200C', '\u200D', '\uFEFF' };
+            string normalized = new string(raw.Where(c => !separators.Contains(c)).ToArray());
+            if (normalized.Any(c => !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))))
+                return ActivationResult.Of(ActivationResultKind.InvalidCharacters, "PromoErrInvalidCharacters");
+            if (normalized.Length < 8 || normalized.Length > 64)
+                return ActivationResult.Of(ActivationResultKind.InvalidCharacters, "PromoErrInvalidLength");
+            string? warningKey = normalized.Any(c => c == 'I' || c == 'O' || c == '0' || c == '1')
+                ? "PromoCodeAmbiguousCharacters" : null;
+            if (!await _gate.WaitAsync(0).ConfigureAwait(false)) return ActivationResult.Of(ActivationResultKind.Rejected, "PromoErrBusy");
 
             try
             {
-                // Требование 9: активация обязана работать и до, и после применения строгих профилей.
                 await FirewallService.Instance.EnsureSelfAllowRuleAsync().ConfigureAwait(false);
-
-                var response = await _api.ActivateAsync(raw, DeviceId, SettingsManager.CurrentVersion)
-                                         .ConfigureAwait(false);
-
-                switch (response.Outcome)
+                var response = await _api.ActivateAsync(normalized, DeviceId, SettingsManager.CurrentVersion).ConfigureAwait(false);
+                ActivationResult result = response.Outcome switch
                 {
-                    case PromoOutcome.Success:
-                        return HandleActivationSuccess(response.Body);
-
-                    case PromoOutcome.NotFound:
-                        // Нейтральный текст: сервер намеренно не различает
-                        // «неверный / использован / отозван / просрочен».
-                        AppLog.Warn($"Активация …{PromoApiClient.MaskCode(raw)}: сервер ответил " +
-                                    $"{response.StatusCode} error={response.ServerError}");
-                        return ActivationResult.Of(ActivationResultKind.InvalidCode, "PromoErrInvalidCode");
-
-                    case PromoOutcome.RateLimited:
-                        AppLog.Warn("Активация: сервер ограничил частоту запросов (429).");
-                        return ActivationResult.Of(ActivationResultKind.RateLimited, "PromoErrRateLimited");
-
-                    case PromoOutcome.Forbidden:
-                        // Для /activate контракт не описывает 403 — не выдумываем смысл,
-                        // но и за «код не найден» это не выдаём.
-                        AppLog.Warn($"Активация: сервер отклонил запрос ({response.StatusCode}, error={response.ServerError}).");
-                        return ActivationResult.Of(ActivationResultKind.Rejected, "PromoErrRejected");
-
-                    case PromoOutcome.BadRequest:
-                        // 400 = баг клиента. Пользователю техническую подробность не показываем.
-                        AppLog.Warn($"Активация: сервер считает запрос некорректным (400, error={response.ServerError}). " +
-                                    $"Это ошибка клиента, нужна правка.");
-                        return ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric");
-
-                    case PromoOutcome.InvalidConfiguration:
-                        return ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrConfig");
-
-                    default:
-                        // NetworkError / Timeout / ServerError / UnexpectedResponse / UnparseableBody —
-                        // все повторы уже исчерпаны. Лицензию НЕ трогаем.
-                        AppLog.Warn($"Активация не выполнена после {response.Attempts} попыток: {response.Outcome} " +
-                                    $"(HTTP {response.StatusCode}).");
-                        return ActivationResult.Of(ActivationResultKind.ServerUnreachable, "PromoErrServerUnreachable");
-                }
+                    PromoOutcome.Success => HandleActivationSuccess(response.Body, normalized),
+                    PromoOutcome.NotFound => ActivationResult.Of(ActivationResultKind.InvalidCode, "PromoErrInvalidCode"),
+                    PromoOutcome.RateLimited => ActivationResult.Of(ActivationResultKind.RateLimited, "PromoErrRateLimited", response.RetryAfterSeconds),
+                    PromoOutcome.BadRequest => ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric"),
+                    PromoOutcome.InvalidConfiguration => ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrConfig"),
+                    _ => ActivationResult.Of(ActivationResultKind.ServerUnreachable, "PromoErrServerUnreachable")
+                };
+                if (response.Outcome == PromoOutcome.BadRequest)
+                    AppLog.Warn($"Активация: HTTP 400 error={response.ServerError}");
+                if (response.Outcome != PromoOutcome.Success && response.Outcome != PromoOutcome.NotFound && response.Outcome != PromoOutcome.RateLimited && response.Outcome != PromoOutcome.BadRequest && response.Outcome != PromoOutcome.InvalidConfiguration)
+                    AppLog.Warn($"Активация не выполнена: {response.Outcome}, HTTP {response.StatusCode}");
+                result.WarningKey = warningKey;
+                return result;
             }
-            catch (Exception ex)
-            {
-                AppLog.Error("Активация промокода", ex);
-                return ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric");
-            }
-            finally
-            {
-                _gate.Release();
-            }
+            catch (Exception ex) { AppLog.Error("Активация промокода", ex); return ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric"); }
+            finally { _gate.Release(); }
         }
 
-        private ActivationResult HandleActivationSuccess(ActivateResponse? body)
+        private ActivationResult HandleActivationSuccess(ActivateResponse? body, string rawCode)
         {
-            if (body == null || !body.Ok || string.IsNullOrWhiteSpace(body.ActivationId))
-            {
-                AppLog.Warn("Сервер вернул 200, но тело не содержит признака успешной активации — игнорируем.");
-                return ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric");
-            }
-
-            var activation = new ActivationInfo
-            {
-                ActivationId = body.ActivationId!,
-                Themes = LicenseStore.NormalizeThemes(body.Themes),
-                ExpiresAt = body.ExpiresAt,
-                LastVerifiedUtc = DateTimeOffset.UtcNow
-            };
-
-            // Промокод намеренно НЕ сохраняется: дальше роль доказательства играет activation_id.
-            _state = new LicenseState
-            {
-                DeviceId = DeviceId,
-                Activation = activation
-            };
-
-            if (!LicenseStore.Save(_state))
-            {
-                AppLog.Warn("Активация принята сервером, но локально сохранить лицензию не удалось.");
-                return ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrSaveFailed");
-            }
-
-            _lastFailureUtc = null;
-            _lastFailureKey = null;
-            _forcedStatus = null;
-            _startupCheckDone = 1;      // активация сама по себе подтвердила лицензию — повторная проверка не нужна
-
+            if (body == null || !body.Ok || string.IsNullOrWhiteSpace(body.ActivationId)) return ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric");
+            _state ??= new LicenseState { DeviceId = DeviceId };
+            _state.DeviceId = DeviceId;
+            var activation = _state.Activations.FirstOrDefault(a => string.Equals(a.ActivationId, body.ActivationId, StringComparison.OrdinalIgnoreCase));
+            if (activation == null) { activation = new ActivationInfo { ActivationId = body.ActivationId! }; _state.Activations.Add(activation); }
+            activation.CodeSuffix = PromoApiClient.MaskCode(rawCode);
+            activation.Themes = LicenseStore.NormalizeThemes(body.Themes);
+            activation.ExpiresAt = body.ExpiresAt;
+            activation.LastVerifiedUtc = DateTimeOffset.UtcNow;
+            activation.State = "active";
+            LicenseStore.Save(_state);
             RecomputeSnapshot();
-
-            AppLog.Ok($"Активация успешна (act={LicenseStore.MaskActivationId(activation.ActivationId)}, " +
-                      $"тем: {activation.Themes.Count}" +
-                      (body.AlreadyActivated ? ", повторная активация — already_activated" : "") + ").");
-
-            return body.AlreadyActivated
-                ? ActivationResult.Of(ActivationResultKind.AlreadyActivated, "PromoOkAlreadyActivated")
-                : ActivationResult.Of(ActivationResultKind.Success, "PromoOkActivated");
+            AppLog.Ok($"Активация успешна (act={LicenseStore.MaskActivationId(activation.ActivationId)}, последние символы кода …{activation.CodeSuffix}, тем: {activation.Themes.Count}{(body.AlreadyActivated ? ", already_activated" : "")}).");
+            return ActivationResult.Of(body.AlreadyActivated ? ActivationResultKind.AlreadyActivated : ActivationResultKind.Success, body.AlreadyActivated ? "PromoOkAlreadyActivated" : "PromoOkActivated");
         }
 
-        // =================================================================================
-        //  Проверка статуса
-        // =================================================================================
-
-        /// <summary>
-        /// Проверяет лицензию на сервере. Single-flight: если проверка уже идёт,
-        /// повторный вызов просто возвращает текущий снимок.
-        /// </summary>
         public async Task<LicenseSnapshot> RevalidateAsync(string reason)
         {
-            if (_state?.Activation == null)
-            {
-                RecomputeSnapshot();
-                return Snapshot;
-            }
-
-            bool automatic = reason != "manual" && reason != "activate";
-
-            if (automatic)
-            {
-                // Не стучим чаще необходимого: лимит сервера общий на IP за NAT.
-                if (DateTimeOffset.UtcNow - _lastAutomaticCheckUtc < MinAutomaticInterval)
-                {
-                    AppLog.Info($"Проверка лицензии ({reason}) пропущена: с предыдущей прошло меньше " +
-                                $"{MinAutomaticInterval.TotalMinutes:0} мин.");
-                    RecomputeSnapshot();   // grace мог истечь и без сервера
-                    return Snapshot;
-                }
-
-                _lastAutomaticCheckUtc = DateTimeOffset.UtcNow;
-            }
-
-            if (!await _gate.WaitAsync(0).ConfigureAwait(false))
-            {
-                AppLog.Info($"Проверка лицензии ({reason}) пропущена: другая операция уже выполняется.");
-                return Snapshot;
-            }
-
+            _state ??= LicenseStore.Load();
+            if (_state == null || _state.Activations.Count == 0) { RecomputeSnapshot(); return Snapshot; }
+            bool automatic = reason != "manual" && reason != "activate" && reason != "startup";
+            if (automatic && DateTimeOffset.UtcNow - _lastAutomaticCheckUtc < TimeSpan.FromMinutes(5)) { RecomputeSnapshot(); return Snapshot; }
+            if (automatic) _lastAutomaticCheckUtc = DateTimeOffset.UtcNow;
+            if (!await _gate.WaitAsync(0).ConfigureAwait(false)) return Snapshot;
             try
             {
                 await FirewallService.Instance.EnsureSelfAllowRuleAsync().ConfigureAwait(false);
-
-                var response = await _api.CheckStatusAsync(_state.Activation.ActivationId, DeviceId)
-                                         .ConfigureAwait(false);
-
-                ApplyStatusResponse(response, reason);
+                foreach (var activation in _state.Activations.ToList())
+                {
+                    var response = await _api.CheckStatusAsync(activation.ActivationId, DeviceId).ConfigureAwait(false);
+                    ApplyStatusResponse(activation, response, reason);
+                }
+                LicenseStore.Save(_state);
             }
-            catch (Exception ex)
-            {
-                AppLog.Error($"Проверка лицензии ({reason})", ex);
-                _lastFailureUtc = DateTimeOffset.UtcNow;
-                _lastFailureKey = "PromoStateCheckFailed";
-            }
-            finally
-            {
-                _gate.Release();
-            }
-
+            catch (Exception ex) { AppLog.Error($"Проверка лицензий ({reason})", ex); }
+            finally { _gate.Release(); }
             RecomputeSnapshot();
             return Snapshot;
         }
 
-        private void ApplyStatusResponse(PromoApiResponse<StatusResponse> response, string reason)
+        private void ApplyStatusResponse(ActivationInfo a, PromoApiResponse<StatusResponse> response, string reason)
         {
-            var activation = _state?.Activation;
-
-            switch (response.Outcome)
+            if (response.Outcome == PromoOutcome.Success && response.Body != null && response.Body.Ok && response.Body.Active)
             {
-                case PromoOutcome.Success:
-                {
-                    var body = response.Body!;
-
-                    if (!body.Ok || !body.Active)
-                    {
-                        // 200, но «не активна» — сервер считает лицензию недействующей.
-                        AppLog.Warn($"Статус ({reason}): сервер ответил ok/active=false, error={response.ServerError}. Темы отключены.");
-                        _lastFailureUtc = null;
-                        _lastFailureKey = null;
-                        Invalidate(activation, LicenseStatus.Revoked);
-                        return;
-                    }
-
-                    activation!.Themes = LicenseStore.NormalizeThemes(body.Themes);
-                    activation.ExpiresAt = body.ExpiresAt;
-                    activation.LastVerifiedUtc = DateTimeOffset.UtcNow;
-
-                    _lastFailureUtc = null;
-                    _lastFailureKey = null;
-                    _forcedStatus = null;   // сервер подтвердил активность — прежний вердикт снят
-                    LicenseStore.Save(_state!);
-
-                    AppLog.Ok($"Статус ({reason}): лицензия активна, тем: {activation.Themes.Count}.");
-                    return;
-                }
-
-                case PromoOutcome.Forbidden:
-                {
-                    string? error = response.ServerError;
-
-                    if (string.Equals(error, "expired", StringComparison.OrdinalIgnoreCase))
-                    {
-                        AppLog.Warn($"Статус ({reason}): срок действия лицензии истёк. Темы отключены.");
-                        _lastFailureKey = "PromoStateExpired";
-                        _lastFailureUtc = DateTimeOffset.UtcNow;
-                        // Контейнер сохраняем: пользователь должен видеть причину, а не «не активировано»
-                        MarkStatus(LicenseStatus.Expired);
-                    }
-                    else
-                    {
-                        // revoked и любой другой 403 трактуем как отзыв
-                        AppLog.Warn($"Статус ({reason}): сервер отозвал лицензию (error={error}). Темы отключены.");
-                        _lastFailureKey = "PromoStateRevoked";
-                        _lastFailureUtc = DateTimeOffset.UtcNow;
-                        Invalidate(activation, LicenseStatus.Revoked);
-                    }
-
-                    return;
-                }
-
-                case PromoOutcome.NotFound:
-                    AppLog.Warn($"Статус ({reason}): сервер не знает такую активацию (not_found). Темы отключены.");
-                    _lastFailureKey = "PromoStateNotFound";
-                    _lastFailureUtc = DateTimeOffset.UtcNow;
-                    Invalidate(activation, LicenseStatus.NotFound);
-                    return;
-
-                case PromoOutcome.BadRequest:
-                    AppLog.Warn($"Статус ({reason}): сервер отклонил запрос как некорректный (400, " +
-                                $"error={response.ServerError}). Это ошибка клиента.");
-                    _lastFailureUtc = DateTimeOffset.UtcNow;
-                    _lastFailureKey = "PromoStateClientError";
-                    return;
-
-                case PromoOutcome.InvalidConfiguration:
-                    _lastFailureUtc = DateTimeOffset.UtcNow;
-                    _lastFailureKey = "PromoStateConfigError";
-                    return;
-
-                default:
-                    // Сеть/таймаут/5xx/429/странный ответ границы — лицензию НЕ трогаем,
-                    // работает offline-grace по last_verified_utc.
-                    _lastFailureUtc = DateTimeOffset.UtcNow;
-                    _lastFailureKey = response.Outcome == PromoOutcome.RateLimited
-                        ? "PromoStateRateLimited"
-                        : "PromoStateUnreachable";
-
-                    AppLog.Warn($"Статус ({reason}): проверка не удалась ({response.Outcome}, HTTP {response.StatusCode}, " +
-                                $"попыток: {response.Attempts}). Работаем по кэшу в пределах grace.");
-                    return;
+                a.Themes = LicenseStore.NormalizeThemes(response.Body.Themes);
+                a.ExpiresAt = response.Body.ExpiresAt;
+                a.LastVerifiedUtc = DateTimeOffset.UtcNow;
+                a.State = "active";
+                AppLog.Ok($"Статус {reason}: активация …{LicenseStore.MaskActivationId(a.ActivationId)} активна, тем: {a.Themes.Count}.");
+                return;
             }
+            if (response.Outcome == PromoOutcome.Forbidden)
+            {
+                a.State = string.Equals(response.ServerError, "expired", StringComparison.OrdinalIgnoreCase) ? "expired" : "revoked";
+                AppLog.Warn($"Статус {reason}: активация …{LicenseStore.MaskActivationId(a.ActivationId)} HTTP 403 error={response.ServerError}.");
+                return;
+            }
+            if (response.Outcome == PromoOutcome.NotFound)
+            {
+                a.State = "not_found";
+                AppLog.Warn($"Статус {reason}: активация …{LicenseStore.MaskActivationId(a.ActivationId)} HTTP 404 not_found.");
+                return;
+            }
+            if (response.Outcome == PromoOutcome.BadRequest || response.Outcome == PromoOutcome.InvalidConfiguration) a.State = "client_error";
+            else a.State = "offline";
+            AppLog.Warn($"Статус {reason}: активация …{LicenseStore.MaskActivationId(a.ActivationId)} {response.Outcome}, HTTP {response.StatusCode}; grace вычисляется по last_verified_utc.");
         }
-
-        /// <summary>Сервер сказал, что активация мертва: удаляем контейнер.</summary>
-        private void Invalidate(ActivationInfo? activation, LicenseStatus status)
-        {
-            LicenseStore.Clear();
-
-            if (_state != null)
-                _state.Activation = null;
-
-            _forcedStatus = status;
-        }
-
-        /// <summary>
-        /// Статус, который сервер сообщил последним (expired/revoked/not_found).
-        /// Имеет приоритет над вычислением по grace, пока пользователь не введёт новый код.
-        /// </summary>
-        private LicenseStatus? _forcedStatus;
-
-        private void MarkStatus(LicenseStatus status)
-        {
-            _forcedStatus = status;
-        }
-
-        // =================================================================================
-        //  Снимок состояния
-        // =================================================================================
 
         private void RecomputeSnapshot()
         {
             var now = DateTimeOffset.UtcNow;
-            var activation = _state?.Activation;
+            var all = _state?.Activations ?? new List<ActivationInfo>();
+            var activeIds = new HashSet<int>();
+            var activeServerThemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool anyOffline = false, anyGraceExhausted = false, anyExpired = false, anyRevoked = false, anyNotFound = false;
+            double? graceLeft = null;
+            var rows = new List<LicenseRow>();
 
-            LicenseSnapshot snapshot;
-
-            if (activation == null || string.IsNullOrWhiteSpace(activation.ActivationId))
+            foreach (var a in all)
             {
-                snapshot = new LicenseSnapshot
+                bool expired = a.ExpiresAt.HasValue && a.ExpiresAt.Value <= now;
+                bool withinGrace = a.LastVerifiedUtc.HasValue && now - a.LastVerifiedUtc.Value <= TimeSpan.FromHours(_config.OfflineGraceHours);
+                bool usable = !expired && (a.State == "active" || (a.State == "offline" && withinGrace));
+                if (a.State == "offline") anyOffline = true;
+                if (!expired && a.State == "offline" && !withinGrace) anyGraceExhausted = true;
+                if (expired || a.State == "expired") anyExpired = true;
+                if (a.State == "revoked") anyRevoked = true;
+                if (a.State == "not_found") anyNotFound = true;
+                if (usable)
                 {
-                    Status = _forcedStatus ?? LicenseStatus.NotActivated,
-                    ThemeIds = Array.Empty<int>(),
-                    ServerThemeIds = Array.Empty<string>(),
-                    HasLicense = false,
-                    ActivationIdMasked = "—",
-                    StatusLineKey = _forcedStatus switch
-                    {
-                        LicenseStatus.Revoked => "PromoStateRevoked",
-                        LicenseStatus.Expired => "PromoStateExpired",
-                        LicenseStatus.NotFound => "PromoStateNotFound",
-                        _ => "PromoStateNotActivated"
-                    }
-                };
-            }
-            else
-            {
-                var serverThemes = LicenseStore.NormalizeThemes(activation.Themes);
-                var themeIds = ThemeCatalog.MapServerThemes(serverThemes);
-
-                double? graceLeft = null;
-                LicenseStatus status;
-                string statusKey;
-
-                // 1. Срок действия
-                if (activation.ExpiresAt.HasValue && activation.ExpiresAt.Value <= now)
-                {
-                    status = LicenseStatus.Expired;
-                    statusKey = "PromoStateExpired";
-                    themeIds = new List<int>();
+                    foreach (var s in LicenseStore.NormalizeThemes(a.Themes)) { activeServerThemes.Add(s); foreach (var id in ThemeCatalog.MapServerThemes(new[] { s })) activeIds.Add(id); }
+                    if (a.State == "offline" && a.LastVerifiedUtc.HasValue) graceLeft = Math.Max(graceLeft ?? double.MaxValue, (TimeSpan.FromHours(_config.OfflineGraceHours) - (now - a.LastVerifiedUtc.Value)).TotalHours);
                 }
-                // 2. Последняя успешная проверка и offline-grace
-                else if (activation.LastVerifiedUtc == null)
-                {
-                    status = LicenseStatus.GraceExhausted;
-                    statusKey = "PromoStateGraceExhausted";
-                    themeIds = new List<int>();
-                }
-                else
-                {
-                    var age = now - activation.LastVerifiedUtc.Value;
-                    var grace = TimeSpan.FromHours(_config.OfflineGraceHours);
-                    graceLeft = Math.Max(0, (grace - age).TotalHours);
-
-                    if (age > grace)
-                    {
-                        status = LicenseStatus.GraceExhausted;
-                        statusKey = "PromoStateGraceExhausted";
-                        themeIds = new List<int>();
-                    }
-                    else if (_lastFailureUtc != null)
-                    {
-                        status = LicenseStatus.ActiveWithinGrace;
-                        statusKey = _lastFailureKey ?? "PromoStateActiveWithinGrace";
-                    }
-                    else
-                    {
-                        status = LicenseStatus.Active;
-                        statusKey = "PromoStateActive";
-                    }
-                }
-
-                // Явный вердикт сервера (отзыв/истечение) важнее локальных расчётов
-                if (_forcedStatus == LicenseStatus.Revoked ||
-                    _forcedStatus == LicenseStatus.NotFound ||
-                    _forcedStatus == LicenseStatus.Expired)
-                {
-                    status = _forcedStatus.Value;
-                    statusKey = status switch
-                    {
-                        LicenseStatus.Revoked => "PromoStateRevoked",
-                        LicenseStatus.NotFound => "PromoStateNotFound",
-                        _ => "PromoStateExpired"
-                    };
-                    themeIds = new List<int>();
-                }
-
-                snapshot = new LicenseSnapshot
-                {
-                    Status = status,
-                    ThemeIds = themeIds,
-                    ServerThemeIds = serverThemes,
-                    ExpiresAt = activation.ExpiresAt,
-                    LastVerifiedUtc = activation.LastVerifiedUtc,
-                    HasLicense = true,
-                    ActivationIdMasked = LicenseStore.MaskActivationId(activation.ActivationId),
-                    GraceHoursLeft = graceLeft,
-                    StatusLineKey = statusKey
-                };
+                string stateKey = a.State switch { "active" => "PromoStateActive", "offline" => withinGrace ? "PromoStateActiveWithinGrace" : "PromoStateGraceExhausted", "expired" => "PromoStateExpired", "revoked" => "PromoStateRevoked", "not_found" => "PromoStateNotFound", _ => "PromoStateClientError" };
+                rows.Add(new LicenseRow { CodeSuffix = a.CodeSuffix, Themes = string.Join(", ", a.Themes), StateKey = stateKey, LastVerified = a.LastVerifiedUtc.HasValue ? LicenseStore.FormatUtc(a.LastVerifiedUtc.Value) : "—" });
             }
 
-            bool themesChanged;
-
+            LicenseStatus status = all.Count == 0 ? LicenseStatus.NotActivated : activeIds.Count > 0 ? (anyOffline ? LicenseStatus.ActiveWithinGrace : LicenseStatus.Active) : anyGraceExhausted ? LicenseStatus.GraceExhausted : anyNotFound ? LicenseStatus.NotFound : anyRevoked ? LicenseStatus.Revoked : anyExpired ? LicenseStatus.Expired : LicenseStatus.ClientError;
+            string key = status switch { LicenseStatus.Active => "PromoStateActive", LicenseStatus.ActiveWithinGrace => "PromoStateActiveWithinGrace", LicenseStatus.GraceExhausted => "PromoStateGraceExhausted", LicenseStatus.Expired => "PromoStateExpired", LicenseStatus.Revoked => "PromoStateRevoked", LicenseStatus.NotFound => "PromoStateNotFound", LicenseStatus.ClientError => "PromoStateClientError", _ => "PromoStateNotActivated" };
+            var snapshot = new LicenseSnapshot { Status = status, ThemeIds = activeIds.ToList(), ServerThemeIds = activeServerThemes.ToList(), HasLicense = all.Count > 0, StatusLineKey = key, GraceHoursLeft = graceLeft, Rows = rows, LastVerifiedUtc = all.Where(a => a.LastVerifiedUtc.HasValue).Select(a => a.LastVerifiedUtc).Max() };
+            bool changed;
             lock (_snapshotLock)
             {
-                themesChanged = !_snapshot.ThemeIds.SequenceEqual(snapshot.ThemeIds)
-                                || _snapshot.Status != snapshot.Status;
-
+                changed = !_snapshot.ThemeIds.SequenceEqual(snapshot.ThemeIds) || _snapshot.Status != snapshot.Status || _snapshot.Rows.Count != snapshot.Rows.Count;
                 _snapshot = snapshot;
             }
-
-            if (themesChanged)
-            {
-                AppLog.Info($"Состояние лицензии: {snapshot.Status}, доступно тем по лицензии: {snapshot.ThemeIds.Count} " +
-                            $"({string.Join(", ", snapshot.ThemeIds)}).");
-
-                try { Changed?.Invoke(); }
-                catch (Exception ex) { AppLog.Error("Подписчик LicenseManager.Changed", ex); }
-            }
+            if (changed)
+                try { Changed?.Invoke(); } catch (Exception ex) { AppLog.Error("Подписчик LicenseManager.Changed", ex); }
         }
 
-        /// <summary>Перечитать лицензию с диска (например, после ручного вмешательства).</summary>
-        public void Reload()
-        {
-            _state = LicenseStore.Load();
-            _forcedStatus = null;
-            _lastFailureUtc = null;
-            _lastFailureKey = null;
-            RecomputeSnapshot();
-        }
-
-        /// <summary>Диагностика: доступен ли сервер. Используется кнопкой «Проверить соединение».</summary>
-        public async Task<(bool reachable, string messageKey)> CheckServerHealthAsync()
-        {
-            try
-            {
-                var response = await _api.CheckHealthAsync().ConfigureAwait(false);
-
-                if (response.IsSuccess && response.Body!.Ok)
-                    return (true, "PromoHealthOk");
-
-                AppLog.Warn($"Диагностика сервера: {response.Outcome}, HTTP {response.StatusCode}.");
-                return (false, "PromoHealthFail");
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Диагностика сервера", ex);
-                return (false, "PromoHealthFail");
-            }
-        }
+        public void Reload() { _state = LicenseStore.Load(); RecomputeSnapshot(); }
+        public async Task<(bool reachable, string messageKey)> CheckServerHealthAsync() { var r = await _api.CheckHealthAsync().ConfigureAwait(false); return (r.IsSuccess && r.Body!.Ok, r.IsSuccess && r.Body!.Ok ? "PromoHealthOk" : "PromoHealthFail"); }
     }
 }

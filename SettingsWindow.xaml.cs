@@ -135,6 +135,7 @@ namespace Yaromir_Firewall_FINAL1
             PromoCodeLabel.Text = Localization.T("PromoCodeLabel");
             PromoCodeTextBox.ToolTip = Localization.T("PromoCodeTooltip");
             PromoActivateButton.Content = Localization.T("PromoActivate");
+            CheckLicensesButton.Content = Localization.T("PromoCheckNow");
             PromoDeviceIdLabel.Text = Localization.T("PromoDeviceIdLabel");
             DeviceIdTextBox.ToolTip = Localization.T("PromoDeviceIdTooltip");
             CopyDeviceIdButton.Content = Localization.T("Copy");
@@ -155,6 +156,8 @@ namespace Yaromir_Firewall_FINAL1
         /// чтобы при смене языка сообщение перевелось, а не осталось старым.
         /// </summary>
         private string? _lastPromoMessageKey;
+        private string? _lastPromoWarningKey;
+        private double _lastRetryAfterSeconds;
 
         private void OnLicenseChanged()
         {
@@ -188,6 +191,15 @@ namespace Yaromir_Firewall_FINAL1
 
             PromoStateText.Text = state;
 
+            PromoLicensesList.Items.Clear();
+            foreach (var row in snapshot.Rows)
+            {
+                string rowState = Localization.T(row.StateKey);
+                PromoLicensesList.Items.Add($"…{row.CodeSuffix} — {rowState} — {row.Themes} — {Localization.T("PromoLastVerified", row.LastVerified)}");
+            }
+            if (snapshot.Rows.Count == 0)
+                PromoLicensesList.Items.Add(Localization.T("PromoNoLicenses"));
+
             // Код устройства показываем всегда: он нужен и для активации, и для переноса.
             try
             {
@@ -199,16 +211,17 @@ namespace Yaromir_Firewall_FINAL1
                 DeviceIdTextBox.Text = string.Empty;
             }
 
-            // Вводить новый код имеет смысл, пока лицензии нет или она недействительна.
-            bool canEnterCode = snapshot.Status != LicenseStatus.Active
-                && snapshot.Status != LicenseStatus.ActiveWithinGrace;
+            // Модель сервера допускает повторную активацию и несколько разных кодов.
+            PromoCodeTextBox.IsEnabled = !_promoBusy;
+            PromoActivateButton.IsEnabled = !_promoBusy;
 
-            PromoCodeTextBox.IsEnabled = canEnterCode && !_promoBusy;
-            PromoActivateButton.IsEnabled = canEnterCode && !_promoBusy;
-
-            PromoResultText.Text = _lastPromoMessageKey != null
-                ? Localization.T(_lastPromoMessageKey)
-                : string.Empty;
+            string resultText = _lastPromoMessageKey == null ? string.Empty
+                : (_lastRetryAfterSeconds > 0
+                    ? Localization.T(_lastPromoMessageKey, Math.Ceiling(_lastRetryAfterSeconds))
+                    : Localization.T(_lastPromoMessageKey));
+            if (_lastPromoWarningKey != null)
+                resultText = Localization.T(_lastPromoWarningKey) + "\n" + resultText;
+            PromoResultText.Text = resultText;
         }
 
         private async void PromoActivate_Click(object sender, RoutedEventArgs e)
@@ -241,6 +254,8 @@ namespace Yaromir_Firewall_FINAL1
             }
 
             _lastPromoMessageKey = result.MessageKey;
+            _lastPromoWarningKey = result.WarningKey;
+            _lastRetryAfterSeconds = result.RetryAfterSeconds;
 
             if (result.Kind == ActivationResultKind.Success ||
                 result.Kind == ActivationResultKind.AlreadyActivated)
@@ -252,6 +267,28 @@ namespace Yaromir_Firewall_FINAL1
             }
 
             RefreshPromoSection();
+        }
+
+        private async void CheckLicenses_Click(object sender, RoutedEventArgs e)
+        {
+            if (_promoBusy) return;
+            _promoBusy = true;
+            RefreshPromoSection();
+            try
+            {
+                await LicenseManager.Instance.RevalidateAsync("manual");
+                _lastPromoMessageKey = "PromoCheckCompleted";
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("Ручная проверка лицензий", ex);
+                _lastPromoMessageKey = "PromoErrServerUnreachable";
+            }
+            finally
+            {
+                _promoBusy = false;
+                RefreshPromoSection();
+            }
         }
 
         private void CopyDeviceId_Click(object sender, RoutedEventArgs e)
