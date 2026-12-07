@@ -27,6 +27,34 @@ namespace Yaromir_Firewall_FINAL1
             _statusTimer.Interval = TimeSpan.FromSeconds(5);
             _statusTimer.Tick += (s, e) => UpdateStatus();
             _statusTimer.Start();
+
+            // Лицензия может измениться прямо во время работы: фоновая проверка,
+            // выход из сна, отзыв или истечение срока. Главное окно живёт столько же,
+            // сколько приложение, поэтому отписываться не нужно.
+            LicenseManager.Instance.Changed += OnLicenseChanged;
+        }
+
+        /// <summary>
+        /// Если тема, которая сейчас на экране, перестала быть доступной
+        /// (лицензию отозвали, срок истёк, offline-grace закончился) — снимаем её
+        /// сразу, не дожидаясь следующего запуска. Требование 4.
+        /// </summary>
+        private void OnLicenseChanged()
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (ThemeCatalog.IsThemeAvailable(_themeState, LicenseManager.Instance.GrantedThemeIds))
+                    return;
+
+                AppLog.Info($"Тема {_themeState} больше не доступна по лицензии — переключаемся на {ThemeCatalog.Fallback}.");
+
+                _themeState = ThemeCatalog.Fallback;
+                ApplyTheme(_themeState);
+
+                var settings = SettingsManager.Instance;
+                settings.Theme = _themeState;
+                settings.Save();
+            });
         }
 
         private void OnLanguageChanged()
@@ -78,17 +106,13 @@ namespace Yaromir_Firewall_FINAL1
         }
 
         /// <summary>
-        /// Темы, доступные пользователю: базовые + разблокированные достижениями.
-        /// Список совпадает с тем, что показывает SettingsWindow.LoadThemeComboBoxItems.
+        /// Темы, доступные пользователю: базовые + разблокированные достижениями
+        /// + выданные действующей лицензией. Источник правды один — ThemeCatalog,
+        /// поэтому список всегда совпадает с тем, что показывает окно настроек.
         /// </summary>
         private static List<int> AvailableThemes()
         {
-            var list = new List<int> { 0, 1, 2, 3 };   // Light, Dark, System, Neon
-
-            if (AchievementFlags.Get(AchievementFlags.Version1_0)) list.Add(4);   // Gold
-            if (AchievementFlags.Get(AchievementFlags.Version2_0)) list.Add(5);   // Silver
-
-            return list;
+            return ThemeCatalog.GetAvailableThemes(LicenseManager.Instance.GrantedThemeIds);
         }
 
         public void ApplyTheme(int state)
@@ -108,6 +132,7 @@ namespace Yaromir_Firewall_FINAL1
                     case 3: themeName = "NeonTheme"; iconText = "💡"; break;
                     case 4: themeName = "GoldTheme"; iconText = "⭐"; break;
                     case 5: themeName = "SilverTheme"; iconText = "🥈"; break;
+                    case 6: themeName = "NewYearTheme"; iconText = "🎄"; break;
                     default: themeName = "LightTheme"; iconText = "☀️"; break;
                 }
 

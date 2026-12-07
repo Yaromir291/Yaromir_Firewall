@@ -34,6 +34,11 @@
     <PackageReference Include="Hardcodet.NotifyIcon.Wpf" Version="2.0.1" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageReference Include="System.Management" Version="10.0.11" />
+
+    <!-- DPAPI: лицензия (activation_id, темы, expires_at, last_verified_utc) хранится
+         зашифрованной в %ProgramData%\Yaromir_Firewall\license.dat. В net8.0-windows
+         ProtectedData вынесен из BCL в отдельный пакет, поэтому он здесь. -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -41,6 +46,7 @@
     <Resource Include="Resources\icon.ico" />
     <Resource Include="Resources\bg_neon.jpg" />
     <Resource Include="Resources\bg_gold.jpg" />
+    <Resource Include="Resources\bg_newyear.png" />
   </ItemGroup>
 
   <ItemGroup>
@@ -111,6 +117,15 @@
     <Resource Include="themes.xaml" />
   </ItemGroup>
 
+  <!-- Конфиг промокодов лежит рядом с .exe и может быть переопределён в
+       %ProgramData%\Yaromir_Firewall\promo_config.json без пересборки.
+       Update, а не Include: файл уже попадает в None стандартным глобом SDK. -->
+  <ItemGroup>
+    <None Update="promo_config.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
   <ItemGroup>
     <Compile Include="Services\AppLog.cs" />
     <Compile Include="Services\AutostartManager.cs" />
@@ -118,6 +133,15 @@
     <Compile Include="Services\NetshRunner.cs" />
     <Compile Include="Services\NetworkMonitor.cs" />
     <Compile Include="Services\SettingsManager.cs" />
+
+    <!-- Промокоды: лицензия на дополнительные темы. Порядок — от данных к логике. -->
+    <Compile Include="Services\Promo\PromoConfig.cs" />
+    <Compile Include="Services\Promo\PromoContracts.cs" />
+    <Compile Include="Services\Promo\DeviceIdentity.cs" />
+    <Compile Include="Services\Promo\LicenseStore.cs" />
+    <Compile Include="Services\Promo\PromoApiClient.cs" />
+    <Compile Include="Services\Promo\ThemeCatalog.cs" />
+    <Compile Include="Services\Promo\LicenseManager.cs" />
     <Compile Include="Models\ConnectionInfo.cs" />
     <Compile Include="Models\ProgramPortRule.cs" />
     <Compile Include="AssemblyInfo.cs" />
