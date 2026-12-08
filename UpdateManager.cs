@@ -127,7 +127,7 @@ namespace Yaromir_Firewall_FINAL1
             string escapedTempZip = EscapePowerShellLiteral(tempZip);
 
             string psScript = $@"
-Start-Sleep -Seconds 3
+Wait-Process -Id {oldPid} -Timeout 30 -ErrorAction SilentlyContinue
 Get-ChildItem -LiteralPath '{escapedAppDir}' -Include *.exe,*.dll,*.pdb,*.config -Recurse | Remove-Item -Force
 Copy-Item -Path '{escapedTempDir}\*' -Destination '{escapedAppDir}' -Recurse -Force
 Start-Process -FilePath '{escapedExe}'
