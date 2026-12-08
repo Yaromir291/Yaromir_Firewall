@@ -128,9 +128,8 @@ namespace Yaromir_Firewall_FINAL1
 
             string psScript = $@"
 Wait-Process -Id {oldPid} -Timeout 30 -ErrorAction SilentlyContinue
-Get-ChildItem -LiteralPath '{escapedAppDir}' -Include *.exe,*.dll,*.pdb,*.config -Recurse | Remove-Item -Force
 Copy-Item -Path '{escapedTempDir}\*' -Destination '{escapedAppDir}' -Recurse -Force
-Start-Process -FilePath '{escapedExe}'
+Start-Process -FilePath '{escapedExe}' -WorkingDirectory '{escapedAppDir}'
 Remove-Item -LiteralPath '{escapedTempDir}' -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath '{escapedTempZip}' -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath '{escapedPsPath}' -Force -ErrorAction SilentlyContinue
