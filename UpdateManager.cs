@@ -126,6 +126,8 @@ namespace Yaromir_Firewall_FINAL1
             string escapedPsPath = EscapePowerShellLiteral(psPath);
             string escapedTempZip = EscapePowerShellLiteral(tempZip);
 
+            int oldPid = Process.GetCurrentProcess().Id; // PID текущего, ещё живого процесса
+            
             string psScript = $@"
 Wait-Process -Id {oldPid} -Timeout 30 -ErrorAction SilentlyContinue
 Copy-Item -Path '{escapedTempDir}\*' -Destination '{escapedAppDir}' -Recurse -Force
