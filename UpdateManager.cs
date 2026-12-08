@@ -58,9 +58,13 @@ namespace Yaromir_Firewall_FINAL1
                     return;
 
                 var asset = Array.Find(release.Assets, item =>
-                    item != null && !string.IsNullOrWhiteSpace(item.DownloadUrl));
+                item != null &&
+                item.DownloadUrl.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
                 if (asset == null)
-                    return;
+                {
+                AppLog.Warn("GitHub updater: в релизе нет zip-ассета.");
+                return;
+                }
 
                 var result = MessageBox.Show(
                     $"Доступно обновление {remoteVersion}. Установить сейчас?",
