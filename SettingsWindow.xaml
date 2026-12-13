@@ -113,6 +113,11 @@
                 <Button x:Name="OpenLogButton" Width="130" Height="30" Margin="0,0,10,0" Click="OpenLog_Click"/>
                 <Button x:Name="SaveButton" Width="100" Height="30" Click="Save_Click"/>
             </StackPanel>
+            <Button x:Name="CheckUpdatesButton"
+                    Content="Проверить обновления"
+                    Click="CheckUpdatesButton_Click"
+                    Margin="0,8,0,0" Padding="12,6"
+                    HorizontalAlignment="Left"/>
         </StackPanel>
     </ScrollViewer>
 </Window>

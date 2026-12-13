@@ -14,6 +14,7 @@ namespace Yaromir_Firewall_FINAL1
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
 
             // БЫЛО: GetProcessesByName("Yaromir_Firewall_FINAL1") — жёстко зашитое имя.
             // Переименуй .exe (или собери под другим именем) — и проверка перестанет
@@ -41,6 +42,7 @@ namespace Yaromir_Firewall_FINAL1
             }
 
             SettingsManager.Instance.Load();
+            AppLog.Info($"startup: настройки {sw.ElapsedMilliseconds} ms");
             Localization.SetLanguage(SettingsManager.Instance.IsRussian);
 
             // Путь к иконке в папке с .exe
@@ -100,7 +102,9 @@ namespace Yaromir_Firewall_FINAL1
             System.Threading.Tasks.Task.Run(() => AutostartManager.Apply(SettingsManager.Instance.AutoStart));
 
             FirewallService.Instance.Start();
+            AppLog.Info($"startup: firewall {sw.ElapsedMilliseconds} ms");
             NetworkMonitor.Instance.Start();
+            AppLog.Info($"startup: монитор {sw.ElapsedMilliseconds} ms");
 
             // Требование 9: наши же запросы к серверу лицензий должны проходить сквозь
             // наши же фильтры. Поэтому сначала ставим служебное правило разрешения для
@@ -108,18 +112,24 @@ namespace Yaromir_Firewall_FINAL1
             // Всё в фоне: netsh и чтение DPAPI-контейнера не должны тормозить показ окна.
             try
             {
-                // MainWindow создаётся только после стартовой /status-проверки:
-                // лицензированные темы не применяются до подтверждения сервера
-                // или расчёта offline-grace.
-                LicenseManager.Instance.InitializeAsync().GetAwaiter().GetResult();
+                // Стартовая /status-проверка больше не держит UI: ждём максимум 5 с.
+                // Task.Run уводит блокирующее ожидание в фоновый поток (иначе deadlock
+                // на UI-контексте). После таймаута проверка НЕ отменяется и продолжает
+                // идти в фоне; темы/grace подхватятся по её фактическому завершении.
+                var initTask = System.Threading.Tasks.Task.Run(
+                    () => LicenseManager.Instance.InitializeAsync().GetAwaiter().GetResult());
+                if (!initTask.Wait(TimeSpan.FromSeconds(5)))
+                    AppLog.Warn("Лицензии: сервер не ответил за 5 с — окно запускается, проверка продолжится в фоне.");
             }
             catch (Exception ex)
             {
                 AppLog.Error("Инициализация лицензий", ex);
             }
+            AppLog.Info($"startup: лицензии {sw.ElapsedMilliseconds} ms");
 
             MainWindow = new MainWindow();
             MainWindow.Show();
+            AppLog.Info($"startup: окно {sw.ElapsedMilliseconds} ms");
 
             // Проверка GitHub-релиза не должна задерживать запуск интерфейса.
             _ = new UpdateManager().CheckAndInstallUpdate();

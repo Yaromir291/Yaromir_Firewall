@@ -549,5 +549,19 @@ namespace Yaromir_Firewall_FINAL1
             MessageBox.Show(Localization.T("SettingsSaved"), "Yaromir Firewall", MessageBoxButton.OK, MessageBoxImage.Information);
             Close();
         }
+
+        private async void CheckUpdatesButton_Click(object sender, RoutedEventArgs e)
+        {
+            var button = sender as System.Windows.Controls.Button;
+            if (button != null) button.IsEnabled = false;
+            try
+            {
+                await new UpdateManager().CheckAndInstallUpdate(manual: true);
+            }
+            finally
+            {
+                if (button != null) button.IsEnabled = true;
+            }
+        }
     }
 }
