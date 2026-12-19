@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -52,11 +53,16 @@ namespace Yaromir_Firewall_FINAL1
     }
 
     /// <summary>
-    /// Запускает netsh ОДИН раз на целый пакет команд (netsh -f script.nsh).
+    /// Запускает пакет команд netsh, каждую — отдельным процессом с аргументами командной строки.
     ///
-    /// Зачем это нужно (раньше было 1 процесс netsh.exe на 1 правило):
-    ///   1. Старт процесса netsh стоит 30–80 мс. Применение чёрного списка из 20 программ
-    ///      раньше = 40 процессов = 2–4 секунды зависшего интерфейса. Теперь = 1 процесс.
+    /// ВАЖНО: раньше пакет шёл через «netsh -f script.nsh» со скриптом в UTF-16. netsh такой
+    /// скрипт не понимает: вместо команды он видит мусор и отвечает «Команда ... не найдена»
+    /// (в логе — кракозябры). Отказ delete при этом помечен как «ожидаемый» и маскировал
+    /// проблему, а каждый add падал. Аргументы процесса передаются в Unicode (CreateProcessW),
+    /// поэтому кириллица в путях работает, а скрипт-файл не нужен вообще.
+    ///
+    /// Что сохранено:
+    ///   1. Очередь команд сериализована (Base Filtering Engine не любит параллельность).
     ///   2. Вывод читается асинхронно, ДО WaitForExit — классический дедлок при
     ///      переполнении pipe-буфера (4 КБ) исключён.
     ///   3. Есть таймаут: если netsh завис, мы не висим вместе с ним вечно.
@@ -69,6 +75,31 @@ namespace Yaromir_Firewall_FINAL1
         private static readonly SemaphoreSlim Gate = new SemaphoreSlim(1, 1);
 
         private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(20);
+
+        // netsh пишет в OEM-кодовой странице консоли (cp866 для русской Windows).
+        // В .NET Core такие кодировки доступны только после регистрации провайдера.
+        private static readonly Encoding OemEncoding = CreateOemEncoding();
+
+        private static Encoding CreateOemEncoding()
+        {
+            try
+            {
+                Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+                return Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+            }
+            catch
+            {
+                return Encoding.UTF8;
+            }
+        }
+
+        /// <summary>Сначала строгий UTF-8, иначе — OEM-страница. Кракозябр в логе больше нет.</summary>
+        private static string Decode(byte[] bytes)
+        {
+            if (bytes.Length == 0) return string.Empty;
+            try { return new UTF8Encoding(false, true).GetString(bytes); }
+            catch (DecoderFallbackException) { return OemEncoding.GetString(bytes); }
+        }
 
         /// <summary>Срабатывает после КАЖДОГО запуска netsh — сюда подключается логгер.</summary>
         public static event Action<NetshResult>? Completed;
@@ -92,18 +123,9 @@ namespace Yaromir_Firewall_FINAL1
 
             await Gate.WaitAsync(ct).ConfigureAwait(false);
 
-            // netsh -f понимает скрипт в Unicode (UTF-16 LE с BOM).
-            // Это важно: пути к программам могут содержать кириллицу ("C:\Программы\...").
-            string script = Path.Combine(Path.GetTempPath(), $"yfw_{Guid.NewGuid():N}.nsh");
-
             try
             {
-                File.WriteAllText(
-                    script,
-                    string.Join(Environment.NewLine, list) + Environment.NewLine,
-                    Encoding.Unicode);
-
-                return await ExecuteAsync(script, list, label, tolerateFailure, ct).ConfigureAwait(false);
+                return await ExecuteAsync(list, label, tolerateFailure, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -114,7 +136,6 @@ namespace Yaromir_Firewall_FINAL1
             finally
             {
                 Gate.Release();
-                TryDelete(script);
             }
         }
 
@@ -135,42 +156,40 @@ namespace Yaromir_Firewall_FINAL1
         }
 
         private static async Task<NetshResult> ExecuteAsync(
-            string script, List<string> list, string label, bool tolerateFailure, CancellationToken ct)
+            List<string> list, string label, bool tolerateFailure, CancellationToken ct)
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "netsh",
-                Arguments = $"-f \"{script}\"",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-
+            // Общий таймаут на весь пакет: 20 с + по 2 с на каждую команду сверх первой.
+            var budget = DefaultTimeout + TimeSpan.FromSeconds(2 * Math.Max(0, list.Count - 1));
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(DefaultTimeout);
+            cts.CancelAfter(budget);
 
-            using var process = new Process { StartInfo = psi };
+            int exitCode = 0;
+            var output = new StringBuilder();
+            var error = new StringBuilder();
 
             try
             {
-                if (!process.Start())
-                    return Finish(new NetshResult { ExitCode = -1, Error = "Не удалось запустить netsh.exe", Commands = list, Label = label, Tolerated = tolerateFailure });
+                foreach (var command in list)
+                {
+                    var one = await RunOneAsync(command, cts.Token).ConfigureAwait(false);
 
-                // ВАЖНО: начинаем вычитывать потоки СРАЗУ, до ожидания завершения.
-                var stdoutTask = process.StandardOutput.ReadToEndAsync();
-                var stderrTask = process.StandardError.ReadToEndAsync();
+                    if (one.ExitCode == -1)
+                        return Finish(new NetshResult { ExitCode = -1, Error = "Не удалось запустить netsh.exe", Commands = list, Label = label, Tolerated = tolerateFailure });
 
-                await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+                    if (one.Output.Length > 0) output.AppendLine(one.Output.TrimEnd());
+                    if (one.Error.Length > 0) error.AppendLine(one.Error.TrimEnd());
 
-                string stdout = await stdoutTask.ConfigureAwait(false);
-                string stderr = await stderrTask.ConfigureAwait(false);
+                    // Как и раньше при скрипте: падение одной команды не отменяет остальные,
+                    // итоговый код — код первой упавшей.
+                    if (one.ExitCode != 0 && exitCode == 0)
+                        exitCode = one.ExitCode;
+                }
 
                 return Finish(new NetshResult
                 {
-                    ExitCode = process.ExitCode,
-                    Output = stdout,
-                    Error = stderr,
+                    ExitCode = exitCode,
+                    Output = output.ToString(),
+                    Error = error.ToString(),
                     Commands = list,
                     Label = label,
                     Tolerated = tolerateFailure
@@ -178,11 +197,10 @@ namespace Yaromir_Firewall_FINAL1
             }
             catch (OperationCanceledException)
             {
-                TryKill(process);
                 return Finish(new NetshResult
                 {
                     ExitCode = -2,
-                    Error = $"netsh не завершился за {DefaultTimeout.TotalSeconds:0} с — процесс убит",
+                    Error = $"netsh не завершился за {budget.TotalSeconds:0} с — процесс убит",
                     Commands = list,
                     Label = label,
                     Tolerated = tolerateFailure
@@ -192,6 +210,52 @@ namespace Yaromir_Firewall_FINAL1
             {
                 return Finish(new NetshResult { ExitCode = -3, Error = ex.Message, Commands = list, Label = label, Tolerated = tolerateFailure });
             }
+        }
+
+        /// <summary>Один запуск netsh.exe: команда уходит строкой аргументов (Unicode).</summary>
+        private static async Task<(int ExitCode, string Output, string Error)> RunOneAsync(string command, CancellationToken token)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "netsh",
+                Arguments = command,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            using var process = new Process { StartInfo = psi };
+
+            try
+            {
+                if (!process.Start())
+                    return (-1, string.Empty, string.Empty);
+
+                // ВАЖНО: начинаем вычитывать потоки СРАЗУ, до ожидания завершения.
+                // Читаем сырые байты и декодируем сами — кодировка вывода netsh не гарантирована.
+                var stdoutTask = ReadAllBytesAsync(process.StandardOutput.BaseStream);
+                var stderrTask = ReadAllBytesAsync(process.StandardError.BaseStream);
+
+                await process.WaitForExitAsync(token).ConfigureAwait(false);
+
+                string stdout = Decode(await stdoutTask.ConfigureAwait(false));
+                string stderr = Decode(await stderrTask.ConfigureAwait(false));
+
+                return (process.ExitCode, stdout, stderr);
+            }
+            catch (OperationCanceledException)
+            {
+                TryKill(process);
+                throw;
+            }
+        }
+
+        private static async Task<byte[]> ReadAllBytesAsync(Stream stream)
+        {
+            using var ms = new MemoryStream();
+            await stream.CopyToAsync(ms).ConfigureAwait(false);
+            return ms.ToArray();
         }
 
         private static NetshResult Finish(NetshResult result)
@@ -205,9 +269,5 @@ namespace Yaromir_Firewall_FINAL1
             try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
         }
 
-        private static void TryDelete(string path)
-        {
-            try { if (File.Exists(path)) File.Delete(path); } catch { }
-        }
     }
 }
