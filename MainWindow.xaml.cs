@@ -27,34 +27,6 @@ namespace Yaromir_Firewall_FINAL1
             _statusTimer.Interval = TimeSpan.FromSeconds(5);
             _statusTimer.Tick += (s, e) => UpdateStatus();
             _statusTimer.Start();
-
-            // Лицензия может измениться прямо во время работы: фоновая проверка,
-            // выход из сна, отзыв или истечение срока. Главное окно живёт столько же,
-            // сколько приложение, поэтому отписываться не нужно.
-            LicenseManager.Instance.Changed += OnLicenseChanged;
-        }
-
-        /// <summary>
-        /// Если тема, которая сейчас на экране, перестала быть доступной
-        /// (лицензию отозвали, срок истёк, offline-grace закончился) — снимаем её
-        /// сразу, не дожидаясь следующего запуска. Требование 4.
-        /// </summary>
-        private void OnLicenseChanged()
-        {
-            Dispatcher.Invoke(() =>
-            {
-                if (ThemeCatalog.IsThemeAvailable(_themeState, LicenseManager.Instance.GrantedThemeIds))
-                    return;
-
-                AppLog.Info($"Тема {_themeState} больше не доступна по лицензии — переключаемся на {ThemeCatalog.Fallback}.");
-
-                _themeState = ThemeCatalog.Fallback;
-                ApplyTheme(_themeState);
-
-                var settings = SettingsManager.Instance;
-                settings.Theme = _themeState;
-                settings.Save();
-            });
         }
 
         private void OnLanguageChanged()
@@ -71,7 +43,6 @@ namespace Yaromir_Firewall_FINAL1
             LangButton.Content = ru ? "🇷🇺" : "🇬🇧";
             AboutButton.ToolTip = Localization.T("TooltipAbout");
             SettingsButton.ToolTip = Localization.T("TooltipSettings");
-            AchievementsButton.ToolTip = Localization.T("TooltipAchievements");
 
             OpenMonitorButton.Content = Localization.T("OpenMonitor");
             WhiteListButton.Content = Localization.T("WhiteList");
@@ -95,7 +66,7 @@ namespace Yaromir_Firewall_FINAL1
             var available = AvailableThemes();
 
             int index = available.IndexOf(_themeState);
-            if (index < 0) index = -1;          // тема недоступна (например, достижения сброшены)
+            if (index < 0) index = -1;          // текущей темы нет в списке — начнём с первой
 
             _themeState = available[(index + 1) % available.Count];
             ApplyTheme(_themeState);
@@ -106,13 +77,12 @@ namespace Yaromir_Firewall_FINAL1
         }
 
         /// <summary>
-        /// Темы, доступные пользователю: базовые + разблокированные достижениями
-        /// + выданные действующей лицензией. Источник правды один — ThemeCatalog,
+        /// Темы, доступные пользователю: все. Источник правды один — ThemeCatalog,
         /// поэтому список всегда совпадает с тем, что показывает окно настроек.
         /// </summary>
         private static List<int> AvailableThemes()
         {
-            return ThemeCatalog.GetAvailableThemes(LicenseManager.Instance.GrantedThemeIds);
+            return ThemeCatalog.GetAvailableThemes();
         }
 
         public void ApplyTheme(int state)
@@ -230,11 +200,6 @@ namespace Yaromir_Firewall_FINAL1
             w.ShowDialog();
         }
 
-        private void OpenAchievements_Click(object sender, RoutedEventArgs e)
-        {
-            var w = new AchievementsWindow { Owner = this };
-            w.ShowDialog();
-        }
     }
 
     public static class SystemThemeHelper

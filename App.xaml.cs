@@ -106,27 +106,6 @@ namespace Yaromir_Firewall_FINAL1
             NetworkMonitor.Instance.Start();
             AppLog.Info($"startup: монитор {sw.ElapsedMilliseconds} ms");
 
-            // Требование 9: наши же запросы к серверу лицензий должны проходить сквозь
-            // наши же фильтры. Поэтому сначала ставим служебное правило разрешения для
-            // собственного .exe (идемпотентно), и только потом — первую проверку статуса.
-            // Всё в фоне: netsh и чтение DPAPI-контейнера не должны тормозить показ окна.
-            try
-            {
-                // Стартовая /status-проверка больше не держит UI: ждём максимум 5 с.
-                // Task.Run уводит блокирующее ожидание в фоновый поток (иначе deadlock
-                // на UI-контексте). После таймаута проверка НЕ отменяется и продолжает
-                // идти в фоне; темы/grace подхватятся по её фактическому завершении.
-                var initTask = System.Threading.Tasks.Task.Run(
-                    () => LicenseManager.Instance.InitializeAsync().GetAwaiter().GetResult());
-                if (!initTask.Wait(TimeSpan.FromSeconds(5)))
-                    AppLog.Warn("Лицензии: сервер не ответил за 5 с — окно запускается, проверка продолжится в фоне.");
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Инициализация лицензий", ex);
-            }
-            AppLog.Info($"startup: лицензии {sw.ElapsedMilliseconds} ms");
-
             MainWindow = new MainWindow();
             MainWindow.Show();
             AppLog.Info($"startup: окно {sw.ElapsedMilliseconds} ms");
@@ -150,13 +129,6 @@ namespace Yaromir_Firewall_FINAL1
             // Порядок важен: сначала снимаем правила (пока процесс ещё жив и у нас есть
             // права администратора), потом гасим трей. Если исключение в одном шаге
             // прервёт остальные, пользователь останется с заблокированным интернетом.
-            // Первым делом гасим лицензии: снимаем таймер периодической проверки,
-            // отписываемся от событий питания и освобождаем общий HttpClient.
-            // Иначе проверка статуса может стартовать в момент, когда правила firewall
-            // уже сняты, а процесс завершается.
-            try { LicenseManager.Instance.Shutdown(); }
-            catch (Exception ex) { AppLog.Error("Остановка проверки лицензий", ex); }
-
             try { NetworkMonitor.Instance.Stop(); }
             catch (Exception ex) { AppLog.Error("Остановка мониторинга", ex); }
 

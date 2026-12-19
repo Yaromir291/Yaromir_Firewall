@@ -148,15 +148,10 @@ namespace Yaromir_Firewall_FINAL1
                     }
                 }
 
-                // 🎖 УСТАНАВЛИВАЕМ ФЛАГ ТЕКУЩЕЙ ВЕРСИИ
-                SetVersionAchievement(CurrentVersion);
-
                 LastVersion = CurrentVersion;
 
-                // Если сохранённая тема недоступна — сбрасываем на системную.
-                // Проверка учитывает и достижения, и темы из действующей лицензии
-                // (раньше здесь были захардкожены только две темы из достижений,
-                // и лицензионная Gold/Silver сбрасывалась бы при каждом запуске).
+                // Если сохранённой темы не существует (например, битый settings.json) —
+                // сбрасываем на системную. Все темы приложения доступны без ограничений.
                 int sanitized = ThemeCatalog.Sanitize(Theme);
                 if (sanitized != Theme)
                 {
@@ -184,21 +179,6 @@ namespace Yaromir_Firewall_FINAL1
             catch (Exception ex)
             {
                 AppLog.Error("Загрузка настроек", ex);
-            }
-        }
-
-        /// <summary>
-        /// При выпуске новой версии достаточно добавить одну строку case.
-        /// Вынесено в метод со string-параметром намеренно: иначе компилятор
-        /// сворачивает сравнение с константой и ругается на недостижимый код.
-        /// </summary>
-        private static void SetVersionAchievement(string version)
-        {
-            switch (version)
-            {
-                case "1.0.0": AchievementFlags.SetTrue(AchievementFlags.Version1_0); break;
-                case "2.0.0": AchievementFlags.SetTrue(AchievementFlags.Version2_0); break;
-                case "3.0.0": AchievementFlags.SetTrue(AchievementFlags.Version3_0); break;
             }
         }
 

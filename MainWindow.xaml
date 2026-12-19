@@ -60,7 +60,6 @@
             <Button x:Name="LangButton" Style="{StaticResource InfoButtonStyle}" Click="LangButton_Click" Content="🇷🇺" Margin="5,0,0,0"/>
             <Button x:Name="AboutButton" Style="{StaticResource InfoButtonStyle}" Content="i" Click="OpenAbout_Click" Margin="5,0,0,0"/>
             <Button x:Name="SettingsButton" Style="{StaticResource InfoButtonStyle}" Click="OpenSettings_Click" Content="⚙️" Margin="5,0,0,0"/>
-            <Button x:Name="AchievementsButton" Style="{StaticResource InfoButtonStyle}" Click="OpenAchievements_Click" Content="🏆" Margin="5,0,0,0"/>
         </StackPanel>
 
         <StackPanel Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center">

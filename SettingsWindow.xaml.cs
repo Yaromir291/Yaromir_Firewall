@@ -36,20 +36,12 @@ namespace Yaromir_Firewall_FINAL1
 
             RefreshProgramsList();
             RefreshLocalization();
-
-            // Пока окно открыто, лицензия может измениться сама: фоновая проверка,
-            // выход компьютера из сна, истечение offline-grace. Список тем и строка
-            // состояния должны за этим успевать.
-            LicenseManager.Instance.Changed += OnLicenseChanged;
             Closed += SettingsWindow_Closed;
         }
 
         private void SettingsWindow_Closed(object? sender, EventArgs e)
         {
-            // Иначе каждое открытое-закрытое окно настроек оставляло бы в LicenseManager
-            // ещё один обработчик, который держит ссылку на закрытое окно.
             Localization.LanguageChanged -= OnLanguageChanged;
-            LicenseManager.Instance.Changed -= OnLicenseChanged;
         }
 
         private void OnLanguageChanged()
@@ -64,16 +56,13 @@ namespace Yaromir_Firewall_FINAL1
         /// <summary>
         /// Загружает темы в ComboBox и выбирает сохранённую.
         ///
-        /// Источник правды один — ThemeCatalog: базовые темы + разблокированные
-        /// достижениями + выданные действующей лицензией. Раньше список хардкодился
-        /// здесь отдельно от MainWindow и SettingsManager, и три копии уже начали
-        /// расходиться (лицензионные Gold/Silver это окно просто не показывало бы).
+        /// Источник правды один — ThemeCatalog: показываем все темы приложения.
         /// </summary>
         private void LoadThemeComboBoxItems()
         {
             ThemeComboBox.Items.Clear();
 
-            foreach (int themeId in ThemeCatalog.GetAvailableThemes(LicenseManager.Instance.GrantedThemeIds))
+            foreach (int themeId in ThemeCatalog.GetAvailableThemes())
                 ThemeComboBox.Items.Add(new ComboBoxItem { Tag = themeId.ToString() });
 
             RefreshComboBoxItems();
@@ -130,198 +119,6 @@ namespace Yaromir_Firewall_FINAL1
             OpenLogButton.Content = Localization.T("OpenLog");
             NewProgramTextBox.ToolTip = Localization.T("NewProgramTooltip");
             PortTextBox.ToolTip = Localization.T("PortTooltip");
-
-            PromoTitle.Text = Localization.T("PromoSectionTitle");
-            PromoCodeLabel.Text = Localization.T("PromoCodeLabel");
-            PromoCodeTextBox.ToolTip = Localization.T("PromoCodeTooltip");
-            PromoActivateButton.Content = Localization.T("PromoActivate");
-            CheckLicensesButton.Content = Localization.T("PromoCheckNow");
-            PromoDeviceIdLabel.Text = Localization.T("PromoDeviceIdLabel");
-            DeviceIdTextBox.ToolTip = Localization.T("PromoDeviceIdTooltip");
-            CopyDeviceIdButton.Content = Localization.T("Copy");
-            TransferCodeButton.Content = Localization.T("PromoTransfer");
-
-            // Состояние лицензии и последний ответ — тоже строки из таблицы,
-            // поэтому при смене языка их надо перерисовать.
-            RefreshPromoSection();
-        }
-
-        // ===== Промокоды и лицензия на темы =====
-
-        /// <summary>Запрос на активацию уже выполняется — не даём нажать кнопку второй раз.</summary>
-        private bool _promoBusy;
-
-        /// <summary>
-        /// Ключ последней показанной строки результата. Храним ключ, а не текст,
-        /// чтобы при смене языка сообщение перевелось, а не осталось старым.
-        /// </summary>
-        private string? _lastPromoMessageKey;
-        private string? _lastPromoWarningKey;
-        private double _lastRetryAfterSeconds;
-
-        private void OnLicenseChanged()
-        {
-            // Событие приходит из фонового таймера/потока проверки — в UI только через Dispatcher.
-            Dispatcher.Invoke(() =>
-            {
-                LoadThemeComboBoxItems();
-                RefreshPromoSection();
-            });
-        }
-
-        /// <summary>
-        /// Перерисовывает блок промокодов по текущему снимку лицензии.
-        /// Все строки берутся из таблицы локализации по ключу: ни сырой error-строки
-        /// сервера, ни HTTP-кода на экране не появляется (требования 3 и 10).
-        /// </summary>
-        private void RefreshPromoSection()
-        {
-            var snapshot = LicenseManager.Instance.Snapshot;
-
-            string state = Localization.T(snapshot.StatusLineKey);
-
-            if (snapshot.LastVerifiedUtc.HasValue)
-                state += " " + Localization.T("PromoLastVerified", LicenseStore.FormatUtc(snapshot.LastVerifiedUtc.Value));
-
-            if (snapshot.ExpiresAt.HasValue)
-                state += " " + Localization.T("PromoExpiresAt", LicenseStore.FormatUtc(snapshot.ExpiresAt.Value));
-
-            if (snapshot.Status == LicenseStatus.ActiveWithinGrace && snapshot.GraceHoursLeft.HasValue)
-                state += " " + Localization.T("PromoGraceLeft", (int)Math.Round(snapshot.GraceHoursLeft.Value));
-
-            PromoStateText.Text = state;
-
-            PromoLicensesList.Items.Clear();
-            foreach (var row in snapshot.Rows)
-            {
-                string rowState = Localization.T(row.StateKey);
-                PromoLicensesList.Items.Add($"…{row.CodeSuffix} — {rowState} — {row.Themes} — {Localization.T("PromoLastVerified", row.LastVerified)}");
-            }
-            if (snapshot.Rows.Count == 0)
-                PromoLicensesList.Items.Add(Localization.T("PromoNoLicenses"));
-
-            // Код устройства показываем всегда: он нужен и для активации, и для переноса.
-            try
-            {
-                DeviceIdTextBox.Text = LicenseManager.Instance.DeviceId;
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Не удалось показать код устройства в настройках", ex);
-                DeviceIdTextBox.Text = string.Empty;
-            }
-
-            // Модель сервера допускает повторную активацию и несколько разных кодов.
-            PromoCodeTextBox.IsEnabled = !_promoBusy;
-            PromoActivateButton.IsEnabled = !_promoBusy;
-
-            string resultText = _lastPromoMessageKey == null ? string.Empty
-                : (_lastRetryAfterSeconds > 0
-                    ? Localization.T(_lastPromoMessageKey, Math.Ceiling(_lastRetryAfterSeconds))
-                    : Localization.T(_lastPromoMessageKey));
-            if (_lastPromoWarningKey != null)
-                resultText = Localization.T(_lastPromoWarningKey) + "\n" + resultText;
-            PromoResultText.Text = resultText;
-        }
-
-        private async void PromoActivate_Click(object sender, RoutedEventArgs e)
-        {
-            if (_promoBusy) return;
-
-            var manager = LicenseManager.Instance;
-
-            _promoBusy = true;
-            _lastPromoMessageKey = "PromoBusy";
-            RefreshPromoSection();
-
-            ActivationResult result;
-            try
-            {
-                // Внутри: маска кода в лог (только последние 4 символа), ретраи,
-                // сохранение лицензии в DPAPI-контейнер. Промокод не сохраняется.
-                result = await manager.ActivateAsync(PromoCodeTextBox.Text);
-            }
-            catch (Exception ex)
-            {
-                // ActivateAsync сам перехватывает сетевые сбои; сюда долетает только
-                // нечто совсем неожиданное. Показываем нейтральный текст, детали — в лог.
-                AppLog.Error("Сбой при активации промокода", ex);
-                result = ActivationResult.Of(ActivationResultKind.ClientError, "PromoErrGeneric");
-            }
-            finally
-            {
-                _promoBusy = false;
-            }
-
-            _lastPromoMessageKey = result.MessageKey;
-            _lastPromoWarningKey = result.WarningKey;
-            _lastRetryAfterSeconds = result.RetryAfterSeconds;
-
-            if (result.Kind == ActivationResultKind.Success ||
-                result.Kind == ActivationResultKind.AlreadyActivated)
-            {
-                // Промокод после успешной активации не нужен и не хранится (требование 2):
-                // стираем его и из поля ввода, чтобы не остался в памяти окна и в скриншотах.
-                PromoCodeTextBox.Clear();
-                LoadThemeComboBoxItems();
-            }
-
-            RefreshPromoSection();
-        }
-
-        private async void CheckLicenses_Click(object sender, RoutedEventArgs e)
-        {
-            if (_promoBusy) return;
-            _promoBusy = true;
-            RefreshPromoSection();
-            try
-            {
-                await LicenseManager.Instance.RevalidateAsync("manual");
-                _lastPromoMessageKey = "PromoCheckCompleted";
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("Ручная проверка лицензий", ex);
-                _lastPromoMessageKey = "PromoErrServerUnreachable";
-            }
-            finally
-            {
-                _promoBusy = false;
-                RefreshPromoSection();
-            }
-        }
-
-        private void CopyDeviceId_Click(object sender, RoutedEventArgs e)
-        {
-            try
-            {
-                if (!string.IsNullOrWhiteSpace(DeviceIdTextBox.Text))
-                    Clipboard.SetText(DeviceIdTextBox.Text);
-
-                _lastPromoMessageKey = "PromoDeviceIdCopied";
-            }
-            catch (Exception ex)
-            {
-                // Буфер обмена бывает занят другим процессом — ронять окно из-за этого не стоит.
-                AppLog.Error("Не удалось скопировать код устройства в буфер обмена", ex);
-                _lastPromoMessageKey = "PromoErrGeneric";
-            }
-
-            RefreshPromoSection();
-        }
-
-        private void TransferCode_Click(object sender, RoutedEventArgs e)
-        {
-            // Требование 11: перенос лицензии на новое устройство НЕ реализуем.
-            // Заглушка честно говорит, что функции пока нет, и подсказывает сохранить
-            // код устройства — он и есть основа будущего переноса.
-            AppLog.Info("Пользователь нажал «Ввести код переноса» — функция ещё не реализована.");
-
-            MessageBox.Show(
-                Localization.T("PromoTransferNotImplemented"),
-                Localization.T("Information"),
-                MessageBoxButton.OK,
-                MessageBoxImage.Information);
         }
 
         private void RefreshProgramsList()

@@ -39,7 +39,7 @@
         <SolidColorBrush x:Key="StatusBrush" Color="#FFE44D"/>
     </ResourceDictionary>
 
-    <!-- СЕРЕБРЯНАЯ ТЕМА (за v2.0) -->
+    <!-- СЕРЕБРЯНАЯ ТЕМА -->
     <ResourceDictionary x:Key="SilverTheme">
         <SolidColorBrush x:Key="BackgroundBrush" Color="#1A1A1A"/>
         <ImageBrush x:Key="BackgroundImage" ImageSource="Resources/bg_silver.jpg" Stretch="UniformToFill"/>
@@ -50,7 +50,7 @@
         <SolidColorBrush x:Key="StatusBrush" Color="#C0C0C0"/>
     </ResourceDictionary>
 
-    <!-- НОВОГОДНЯЯ ТЕМА (премиум: выдаётся промокодом, сервер присылает «New year») -->
+    <!-- НОВОГОДНЯЯ ТЕМА -->
     <ResourceDictionary x:Key="NewYearTheme">
         <SolidColorBrush x:Key="BackgroundBrush" Color="#2B1710"/>
         <ImageBrush x:Key="BackgroundImage" ImageSource="Resources/bg_newyear.png" Stretch="UniformToFill"/>
