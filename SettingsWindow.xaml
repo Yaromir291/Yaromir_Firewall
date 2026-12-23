@@ -1,7 +1,7 @@
 <Window x:Class="Yaromir_Firewall_FINAL1.SettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Настройки" Height="800" Width="600"
+        Title="Настройки" Height="460" Width="600"
         WindowStartupLocation="CenterScreen"
         ResizeMode="NoResize"
         Background="{DynamicResource BackgroundBrush}"
@@ -25,51 +25,6 @@
                       FontSize="14" Foreground="{DynamicResource ForegroundBrush}"/>
 
             <Separator Margin="0,0,0,15"/>
-
-            <TextBlock x:Name="PortRulesTitle" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,0,0,10"/>
-
-            <TextBlock x:Name="ProgramsLabel" FontSize="14" Margin="0,0,0,5"/>
-            <ListBox x:Name="ProgramsListBox" Width="250" Height="120" Margin="0,0,0,5"
-                     HorizontalAlignment="Left" SelectionChanged="ProgramsListBox_SelectionChanged"
-                     Background="{DynamicResource BackgroundBrush}"
-                     Foreground="{DynamicResource ForegroundBrush}"/>
-
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,15">
-                <TextBox x:Name="NewProgramTextBox" Width="170" Margin="0,0,5,0"/>
-                <Button x:Name="AddProgramButton" Width="75" Margin="0,0,5,0" Click="AddProgram_Click"/>
-                <Button x:Name="RemoveProgramButton" Width="75" Click="RemoveProgram_Click"/>
-            </StackPanel>
-
-            <Grid Margin="0,0,0,10">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                    <TextBlock x:Name="AllowedPortsLabel" FontSize="13" Margin="0,0,0,5"/>
-                    <ListBox x:Name="AllowedPortsListBox" Height="100"
-                             Background="{DynamicResource BackgroundBrush}"
-                             Foreground="{DynamicResource ForegroundBrush}"/>
-                </StackPanel>
-
-                <StackPanel Grid.Column="1" Margin="10,0,0,0">
-                    <TextBlock x:Name="BlockedPortsLabel" FontSize="13" Margin="0,0,0,5"/>
-                    <ListBox x:Name="BlockedPortsListBox" Height="100"
-                             Background="{DynamicResource BackgroundBrush}"
-                             Foreground="{DynamicResource ForegroundBrush}"/>
-                </StackPanel>
-            </Grid>
-
-            <TextBlock x:Name="PortInputLabel" FontSize="14" Margin="0,10,0,5"/>
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,5">
-                <TextBox x:Name="PortTextBox" Width="100" Margin="0,0,5,0" PreviewTextInput="PortTextBox_PreviewTextInput"/>
-                <Button x:Name="AllowPortButton" Width="90" Margin="0,0,5,0" Click="AllowPort_Click"/>
-                <Button x:Name="BlockPortButton" Width="90" Margin="0,0,5,0" Click="BlockPort_Click"/>
-                <Button x:Name="RemovePortButton" Width="75" Click="RemovePort_Click"/>
-            </StackPanel>
-
-            <Separator Margin="0,15,0,15"/>
 
             <!-- Кнопки внизу -->
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">

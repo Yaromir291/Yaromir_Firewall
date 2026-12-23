@@ -23,13 +23,13 @@ namespace Yaromir_Firewall_FINAL1
         private const string RuleBlockInternetV6 = "YFW_Block_Internet_v6";
 
         /// <summary>
-        /// Служебное правило: собственный исходящий трафик приложения (проверка лицензий,
-        /// диагностика сервера). Создаётся раньше остальных, чтобы активация промокода
-        /// работала и до, и после применения строгих профилей (требование 9).
+        /// УСТАРЕВШЕЕ правило «разрешить исходящий трафик самого приложения».
+        /// Его создавали старые версии ради проверки лицензий и активации промокодов; сервер
+        /// и промокоды удалены, правило больше не создаётся. Но у тех, кто обновился со старой
+        /// версии, оно осталось в Windows Firewall навсегда (Stop() его не снимал), поэтому
+        /// имя хранится здесь ТОЛЬКО для очистки (см. LegacyRules).
         /// </summary>
-        private const string RuleAllowSelfOut = "YFW_Allow_Self_Out";
-
-        private int _selfRuleCreated;   // 0 = ещё не создано, 1 = создано/создаётся
+        private const string LegacyRuleAllowSelfOut = "YFW_Allow_Self_Out";
 
         /// <summary>Полный путь к собственному .exe (для правил и для защиты от само-блокировки).</summary>
         public static string OwnExecutablePath { get; } = ResolveOwnPath();
@@ -81,61 +81,24 @@ namespace Yaromir_Firewall_FINAL1
             }
         }
 
-        /// <summary>
-        /// Гарантирует наличие служебного правила для собственного трафика.
-        /// Идемпотентно и дёшего: после первого успешного создания повторных обращений к netsh нет.
-        /// </summary>
-        public async Task EnsureSelfAllowRuleAsync()
-        {
-            if (Interlocked.CompareExchange(ref _selfRuleCreated, 1, 0) != 0)
-                return;   // уже создано или создаётся прямо сейчас
-
-            string path = OwnExecutablePath;
-            if (string.IsNullOrEmpty(path))
-            {
-                Interlocked.Exchange(ref _selfRuleCreated, 0);
-                AppLog.Warn("Собственный путь не определён — служебное правило не создано.");
-                return;
-            }
-
-            try
-            {
-                // delete — терпимо (правила может ещё не быть), add — строго:
-                // нам важно знать, действительно ли разрешение появилось.
-                await NetshRunner.RunAsync(new[]
-                {
-                    $"advfirewall firewall delete rule name=\"{RuleAllowSelfOut}\""
-                }, "подчистка служебного правила", tolerateFailure: true).ConfigureAwait(false);
-
-                var result = await NetshRunner.RunAsync(new[]
-                {
-                    $"advfirewall firewall add rule name=\"{RuleAllowSelfOut}\" dir=out action=allow program=\"{path}\""
-                }, "служебное разрешение собственного трафика").ConfigureAwait(false);
-
-                if (result.Ok)
-                {
-                    _appliedRules[RuleAllowSelfOut] = 0;
-                    Log($"[+] Служебное правило {RuleAllowSelfOut} создано для {path}.");
-                }
-                else
-                {
-                    Interlocked.Exchange(ref _selfRuleCreated, 0);   // разрешаем повторить позже
-                    Log($"[!] Служебное правило создать не удалось: {result.FailText}");
-                }
-            }
-            catch (Exception ex)
-            {
-                Interlocked.Exchange(ref _selfRuleCreated, 0);
-                Log($"[!] Ошибка создания служебного правила: {ex.Message}");
-            }
-        }
-
-        // Правила старых версий — удаляются при старте (миграция).
+        // Правила старых версий — удаляются при первом запуске новой версии (миграция).
         private static readonly string[] LegacyRules =
         {
             "Block_All_Inbound",
-            "Allow_LocalSubnet_Inbound"
+            "Allow_LocalSubnet_Inbound",
+            LegacyRuleAllowSelfOut
         };
+
+        /// <summary>Служебные правила базовой защиты (пересоздаются при каждом запуске).</summary>
+        private static readonly string[] ServiceRules =
+        {
+            RuleLocalSubnet,
+            RuleBlockInternetV4,
+            RuleBlockInternetV6
+        };
+
+        /// <summary>Правило для netsh: имя (для реестра), команда и пометка для лога.</summary>
+        private sealed record RuleAdd(string Name, string Command, string Kind);
 
         // ==================== «Всё, кроме локальной сети» ====================
         // ⚠️ ВАЖНО. В Windows Firewall правило BLOCK ВСЕГДА приоритетнее ALLOW,
@@ -147,14 +110,24 @@ namespace Yaromir_Firewall_FINAL1
         // Правильный способ без своего драйвера — блокировать НЕ «всё»,
         // а только диапазоны публичных адресов. Тогда под правило не попадают
         // 10/8, 172.16/12, 192.168/16, 169.254/16, 127/8 — локальная сеть живёт.
+        //
+        // БЫЛО: диапазоны специально обходили 100.64.0.0/10 (CGNAT операторов, RFC 6598)
+        // и обрывались на 223.255.255.255 — то есть мультикаст 224/4, зарезервированный 240/4
+        // и 255.255.255.255 оставались «дырой». Теперь они внутри блокируемых диапазонов.
+        //
+        // ВАЖНО про смысл: правило входящее, а remoteip — это ИСТОЧНИК пакета. Так блокируются
+        // пакеты, ПРИШЕДШИЕ С адресов CGNAT/мультикаста/широковещания (подмена источника,
+        // «мартышки», трафик из пространства оператора). Приходящий к нам мультикаст-ТРАФИК
+        // (mDNS, SSDP) отсекается по АДРЕСУ НАЗНАЧЕНИЯ (localip) — это отдельное решение,
+        // оно ломает обнаружение устройств в локальной сети и здесь намеренно не применяется.
+        // Широковещание 255.255.255.255 по localip тем более не режем: так приходят ответы DHCP.
         private const string PublicIpv4Ranges =
             "1.0.0.0-9.255.255.255," +
-            "11.0.0.0-100.63.255.255," +
-            "100.128.0.0-126.255.255.255," +
+            "11.0.0.0-126.255.255.255," +          // включая CGNAT 100.64.0.0/10
             "128.0.0.0-169.253.255.255," +
             "169.255.0.0-172.15.255.255," +
             "172.32.0.0-192.167.255.255," +
-            "192.169.0.0-223.255.255.255";
+            "192.169.0.0-255.255.255.255";         // включая 224.0.0.0/4, 240.0.0.0/4 и 255.255.255.255
 
         // Глобальный unicast IPv6 (2000::/3). Не трогаем ::1, fe80::/10 (link-local), fc00::/7 (ULA).
         private const string PublicIpv6Ranges =
@@ -209,7 +182,13 @@ namespace Yaromir_Firewall_FINAL1
         /// <summary>
         /// Включает базовую защиту. UI-поток не блокирует: вся работа с netsh уходит в пул потоков.
         /// </summary>
-        public void Start()
+        /// <param name="runMigration">
+        /// true — первый запуск или смена версии: дополнительно вычищаем правила старых версий.
+        /// При обычном перезапуске той же версии это лишние вызовы netsh. Сами служебные правила
+        /// пересоздаются при КАЖДОМ запуске: Stop() снимает их при выходе, так что без этого
+        /// защиты после перезапуска просто не было бы.
+        /// </param>
+        public void Start(bool runMigration = true)
         {
             if (_started) return;
             _started = true;
@@ -218,31 +197,7 @@ namespace Yaromir_Firewall_FINAL1
             {
                 try
                 {
-                    var commands = new List<string>();
-
-                    // Миграция: вычищаем правила старых версий
-                    foreach (var legacy in LegacyRules)
-                        commands.Add($"advfirewall firewall delete rule name=\"{legacy}\"");
-
-                    // Пересоздаём служебные правила (delete + add = идемпотентность)
-                    foreach (var name in new[] { RuleLocalSubnet, RuleBlockInternetV4, RuleBlockInternetV6 })
-                        commands.Add($"advfirewall firewall delete rule name=\"{name}\"");
-
-                    commands.Add($"advfirewall firewall add rule name=\"{RuleLocalSubnet}\" dir=in action=allow remoteip=localsubnet");
-                    commands.Add($"advfirewall firewall add rule name=\"{RuleBlockInternetV4}\" dir=in action=block protocol=any remoteip={PublicIpv4Ranges}");
-                    commands.Add($"advfirewall firewall add rule name=\"{RuleBlockInternetV6}\" dir=in action=block protocol=any remoteip={PublicIpv6Ranges}");
-
-                    _appliedRules[RuleLocalSubnet] = 0;
-                    _appliedRules[RuleBlockInternetV4] = 0;
-                    _appliedRules[RuleBlockInternetV6] = 0;
-
-                    // ОДИН процесс netsh.exe на весь пакет вместо прежних пяти
-                    var result = NetshRunner.Run(commands, "базовая защита", tolerateFailure: true);
-
-                    if (result.Success)
-                        Log("[+] Базовая защита включена: входящие из интернета заблокированы, локальная сеть разрешена.");
-                    else
-                        Log($"[!] Базовая защита включена НЕ полностью: {result.FailText}");
+                    ApplyBaseProtection(runMigration);
                 }
                 catch (Exception ex)
                 {
@@ -250,7 +205,96 @@ namespace Yaromir_Firewall_FINAL1
                 }
 
                 ApplyBlacklistCore();
+
+                // Принудительная сверка с реальным состоянием Windows Firewall: что программа
+                // «применила» и что система реально приняла — разные вещи.
+                try { ResyncRuleCache(); }
+                catch (Exception ex) { Log($"[!] Сверка правил не удалась: {ex.Message}"); }
+
+                StartResyncTimer();
             });
+        }
+
+        private void ApplyBaseProtection(bool runMigration)
+        {
+            // Шаг 1. Очистка. Здесь отказ — норма (правила могло и не быть), поэтому tolerateFailure.
+            // РАНЬШЕ delete и add шли ОДНИМ пакетом с tolerateFailure: первый же delete
+            // несуществующего правила (код 1) превращал весь отчёт в «ожидаемо, игнорируем» —
+            // успешное создание allow-правила не попадало в лог, а провал add не был виден.
+            var cleanup = new List<string>();
+
+            if (runMigration)
+            {
+                Log("[i] Первый запуск этой версии — удаляем правила старых версий.");
+                foreach (var legacy in LegacyRules)
+                    cleanup.Add($"advfirewall firewall delete rule name=\"{legacy}\"");
+            }
+
+            foreach (var name in ServiceRules)
+                cleanup.Add($"advfirewall firewall delete rule name=\"{name}\"");
+
+            NetshRunner.Run(cleanup, "очистка служебных правил", tolerateFailure: true);
+
+            // Шаг 2. Создание — СТРОГО, отдельным пакетом. Итог по каждому правилу — в лог.
+            var adds = new List<RuleAdd>
+            {
+                new RuleAdd(RuleLocalSubnet,
+                    $"advfirewall firewall add rule name=\"{RuleLocalSubnet}\" dir=in action=allow remoteip=localsubnet",
+                    "allow, локальная сеть"),
+                new RuleAdd(RuleBlockInternetV4,
+                    $"advfirewall firewall add rule name=\"{RuleBlockInternetV4}\" dir=in action=block protocol=any remoteip={PublicIpv4Ranges}",
+                    "block, публичный IPv4"),
+                new RuleAdd(RuleBlockInternetV6,
+                    $"advfirewall firewall add rule name=\"{RuleBlockInternetV6}\" dir=in action=block protocol=any remoteip={PublicIpv6Ranges}",
+                    "block, публичный IPv6")
+            };
+
+            ApplyRules(adds, "базовая защита");
+
+            int ok = adds.Count(a => _appliedRules.ContainsKey(a.Name));
+            if (ok == adds.Count)
+                Log("[+] Базовая защита включена: входящие из интернета заблокированы, локальная сеть разрешена.");
+            else
+                Log($"[!] Базовая защита включена НЕ полностью: система приняла {ok} из {adds.Count} правил.");
+        }
+
+        /// <summary>
+        /// Применяет правила строгим пакетом и отмечает в реестре ТОЛЬКО те, чью команду
+        /// netsh выполнил с кодом 0. Раньше реестр заполнялся заранее и независимо от результата,
+        /// поэтому счётчик в интерфейсе и IsBlocked «врали» при любом отказе системы.
+        /// </summary>
+        private NetshResult ApplyRules(IReadOnlyList<RuleAdd> adds, string label)
+        {
+            var result = NetshRunner.Run(adds.Select(a => a.Command).ToList(), label);
+            RecordApplied(adds, result);
+            return result;
+        }
+
+        private async Task<NetshResult> ApplyRulesAsync(IReadOnlyList<RuleAdd> adds, string label)
+        {
+            var result = await NetshRunner.RunAsync(adds.Select(a => a.Command).ToList(), label).ConfigureAwait(false);
+            RecordApplied(adds, result);
+            return result;
+        }
+
+        private void RecordApplied(IReadOnlyList<RuleAdd> adds, NetshResult result)
+        {
+            foreach (var add in adds)
+            {
+                var item = result.Items.FirstOrDefault(i => i.Command == add.Command);
+
+                if (item != null && item.Success)
+                {
+                    _appliedRules[add.Name] = 0;
+                    Log($"[+] Правило «{add.Name}» ({add.Kind}) принято системой.");
+                }
+                else
+                {
+                    _appliedRules.TryRemove(add.Name, out _);
+                    string why = item != null ? item.FailText : result.FailText;
+                    Log($"[!] Правило «{add.Name}» ({add.Kind}) НЕ применено: {why}");
+                }
+            }
         }
 
         /// <summary>
@@ -260,6 +304,7 @@ namespace Yaromir_Firewall_FINAL1
         public void Stop()
         {
             _started = false;
+            StopResyncTimer();
 
             try
             {
@@ -316,8 +361,7 @@ namespace Yaromir_Firewall_FINAL1
                     _appliedRules.TryRemove(key, out _);
 
                 // 2. Сначала резолвим ВСЕ пути (это дорогая операция), потом один раз дёргаем netsh
-                var commands = new List<string>();
-                var created = new List<string>();
+                var adds = new List<RuleAdd>();
 
                 foreach (var exeName in settings.BlackListCopy())
                 {
@@ -330,31 +374,28 @@ namespace Yaromir_Firewall_FINAL1
                     }
 
                     string ruleName = RuleNameFor(exeName);
-                    commands.Add($"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=block program=\"{fullPath}\"");
-                    commands.Add($"advfirewall firewall add rule name=\"{ruleName}_out\" dir=out action=block program=\"{fullPath}\"");
-                    created.Add(ruleName);
-                    created.Add(ruleName + "_out");
+                    adds.Add(new RuleAdd(ruleName,
+                        $"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=block program=\"{fullPath}\"",
+                        $"блокировка {exeName}, входящие"));
+                    adds.Add(new RuleAdd(ruleName + "_out",
+                        $"advfirewall firewall add rule name=\"{ruleName}_out\" dir=out action=block program=\"{fullPath}\"",
+                        $"блокировка {exeName}, исходящие"));
                 }
 
-                if (commands.Count == 0)
+                if (adds.Count == 0)
                 {
                     Log("[i] Чёрный список пуст — правила программ не создавались.");
                     return;
                 }
 
-                // Строгая проверка: здесь отказ = реально неприменённое правило
-                var result = NetshRunner.Run(commands, "чёрный список");
-                if (result.Success)
-                {
-                    foreach (var name in created)
-                        _appliedRules[name] = 0;
+                // Строгая проверка: реестр заполняется по каждому правилу отдельно.
+                ApplyRules(adds, "чёрный список");
 
-                    Log($"[+] Чёрный список применён: {created.Count / 2} программ, {commands.Count} команд, 1 процесс netsh.");
-                }
+                int applied = adds.Count(a => _appliedRules.ContainsKey(a.Name));
+                if (applied == adds.Count)
+                    Log($"[+] Чёрный список применён: {adds.Count / 2} программ, {adds.Count} правил.");
                 else
-                {
-                    Log($"[!] Чёрный список применён НЕ полностью: {result.FailText}");
-                }
+                    Log($"[!] Чёрный список применён НЕ полностью: система приняла {applied} из {adds.Count} правил.");
             }
             catch (Exception ex)
             {
@@ -381,9 +422,9 @@ namespace Yaromir_Firewall_FINAL1
         /// </summary>
         public async Task<NetshResult> BlockProgramAsync(string exeName, bool killRunning)
         {
-            // Нельзя заблокировать самих себя: приложение перестанет проверять лицензии
+            // Нельзя заблокировать самих себя: приложение перестанет проверять обновления
             // и управлять правилами. В Windows Firewall block всегда приоритетнее allow,
-            // поэтому служебное правило YFW_Allow_Self_Out от такой блокировки не спасло бы —
+            // поэтому никакое allow-правило от такой блокировки не спасло бы —
             // единственный надёжный способ не дать себе выстрелить в ногу — отказать сразу.
             if (IsOwnExecutable(exeName))
             {
@@ -476,18 +517,22 @@ namespace Yaromir_Firewall_FINAL1
                     $"advfirewall firewall delete rule name=\"{ruleName}_out\""
                 }, $"подчистка дублей {exeName}", tolerateFailure: true).ConfigureAwait(false);
 
-                var result = await NetshRunner.RunAsync(new[]
+                var adds = new[]
                 {
-                    $"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=block program=\"{fullPath}\"",
-                    $"advfirewall firewall add rule name=\"{ruleName}_out\" dir=out action=block program=\"{fullPath}\""
-                }, $"блокировка {exeName}").ConfigureAwait(false);
+                    new RuleAdd(ruleName,
+                        $"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=block program=\"{fullPath}\"",
+                        $"блокировка {exeName}, входящие"),
+                    new RuleAdd(ruleName + "_out",
+                        $"advfirewall firewall add rule name=\"{ruleName}_out\" dir=out action=block program=\"{fullPath}\"",
+                        $"блокировка {exeName}, исходящие")
+                };
+
+                var result = await ApplyRulesAsync(adds, $"блокировка {exeName}").ConfigureAwait(false);
 
                 if (result.Success)
-                {
-                    _appliedRules[ruleName] = 0;
-                    _appliedRules[ruleName + "_out"] = 0;
                     Log($"[+] {exeName} заблокирован.");
-                }
+                else
+                    Log($"[!] {exeName}: блокировка применена не полностью — {result.FailText}");
 
                 return result;
             }
@@ -513,12 +558,22 @@ namespace Yaromir_Firewall_FINAL1
                     $"advfirewall firewall delete rule name=\"{ruleName}_out\""
                 }, $"снятие блокировки {exeName}", tolerateFailure: true).ConfigureAwait(false);
 
-                _appliedRules.TryRemove(ruleName, out _);
-                _appliedRules.TryRemove(ruleName + "_out", out _);
                 _pathCache.TryRemove(exeName, out _);
 
-                // При tolerateFailure код возврата не показатель: правила могло и не быть.
-                // Считаем успехом, если наших правил в реестре больше нет.
+                // Реестр трогаем только по факту. Код 0 у обеих команд = правила удалены.
+                // Ненулевой код — либо правила и не было, либо удалить не вышло; различить это без
+                // разбора локализованного текста нельзя, поэтому правду берём из системы сверкой.
+                bool allDeleted = result.Items.Count > 0 && result.Items.All(i => i.Success);
+                if (allDeleted)
+                {
+                    _appliedRules.TryRemove(ruleName, out _);
+                    _appliedRules.TryRemove(ruleName + "_out", out _);
+                }
+                else
+                {
+                    _ = Task.Run((Action)ResyncRuleCache);
+                }
+
                 return result;
             }
             catch (Exception ex)
@@ -540,14 +595,15 @@ namespace Yaromir_Firewall_FINAL1
                     namesBefore.Select(n => $"advfirewall firewall delete rule name=\"{n}\""),
                     "массовое удаление правил программ",
                     tolerateFailure: true);
-
-                foreach (var n in namesBefore)
-                    _appliedRules.TryRemove(n, out _);
             }
 
             _pathCache.Clear();
 
             var namesAfter = GetBlockRuleNames();
+
+            // Из реестра убираем только то, чего в системе после очистки действительно нет.
+            foreach (var n in namesBefore.Where(n => !namesAfter.Contains(n, StringComparer.OrdinalIgnoreCase)))
+                _appliedRules.TryRemove(n, out _);
             if (namesAfter.Count == 0)
             {
                 Log("[+] Все правила блокировки чёрного списка удалены, проверено повторным запросом.");
@@ -747,37 +803,131 @@ namespace Yaromir_Firewall_FINAL1
         /// </summary>
         public int GetRuleCount() => _appliedRules.Count;
 
+        // ==================== Сверка реестра с реальной системой ====================
+
+        private System.Threading.Timer? _resyncTimer;
+        private int _resyncRunning;
+        private static readonly TimeSpan ResyncInterval = TimeSpan.FromMinutes(5);
+
+        // Ожидаемые правила, которых нет в системе, о которых мы уже сообщили (чтобы не спамить в лог).
+        private readonly HashSet<string> _driftReported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        private void StartResyncTimer()
+        {
+            if (!_started) return;
+
+            _resyncTimer?.Dispose();
+            _resyncTimer = new System.Threading.Timer(_ =>
+            {
+                try { ResyncRuleCache(); }
+                catch (Exception ex) { Log($"[!] Периодическая сверка правил не удалась: {ex.Message}"); }
+            }, null, ResyncInterval, ResyncInterval);
+        }
+
+        private void StopResyncTimer()
+        {
+            _resyncTimer?.Dispose();
+            _resyncTimer = null;
+        }
+
         /// <summary>
-        /// Принудительно пересчитать состояние по фактическим правилам системы
-        /// (например, если пользователь вручную полазил в wf.msc).
-        /// Одно обращение к netsh, разбор — без привязки к языку Windows.
+        /// Сверяет реестр применённых правил с тем, что РЕАЛЬНО есть в Windows Firewall
+        /// (пользователь мог полазить в wf.msc, другая программа — удалить правило, netsh —
+        /// молча не выполнить команду). Один вызов netsh, разбор без привязки к языку Windows.
+        ///
+        /// Что делает: убирает из реестра правила, которых в системе нет; добавляет найденные;
+        /// пишет в лог ожидаемые правила, которых нет. Если netsh не вернул список — реестр
+        /// остаётся как есть (состояние неизвестно, затирать «правду» нельзя).
         /// </summary>
         public void ResyncRuleCache()
         {
-            _appliedRules.Clear();
+            if (Interlocked.Exchange(ref _resyncRunning, 1) == 1)
+                return;   // сверка уже идёт
 
-            foreach (var name in GetBlockRuleNames())
-                _appliedRules[name] = 0;
+            try
+            {
+                var res = NetshRunner.Run(
+                    new[] { "advfirewall firewall show rule name=all" },
+                    "сверка правил с системой",
+                    tolerateFailure: true);
 
-            var res = NetshRunner.Run(
-                new[] { "advfirewall firewall show rule name=all" },
-                "синхронизация кэша правил",
-                tolerateFailure: true);
+                if (string.IsNullOrWhiteSpace(res.Output))
+                {
+                    Log($"[!] Сверка правил: netsh не вернул список ({res.FailText}) — реестр оставлен как есть.");
+                    return;
+                }
 
-            foreach (string rawLine in res.Output.Split('\n'))
+                var present = ParseOurRuleNames(res.Output);
+
+                foreach (var key in _appliedRules.Keys.ToList())
+                {
+                    if (!present.Contains(key) && _appliedRules.TryRemove(key, out _))
+                        Log($"[!] Сверка: правило «{key}» числилось применённым, но в системе его нет.");
+                }
+
+                foreach (var name in present)
+                    _appliedRules[name] = 0;
+
+                // Ожидаемые правила, которых нет в системе. Только сообщаем: молча чинить
+                // состояние, которое пользователь мог изменить сам, было бы неуважением.
+                var expected = new List<string>();
+                if (_started)
+                    expected.AddRange(ServiceRules);
+
+                foreach (var exe in SettingsManager.Instance.BlackListCopy())
+                {
+                    string rule = RuleNameFor(exe);
+                    expected.Add(rule);
+                    expected.Add(rule + "_out");
+                }
+
+                lock (_driftReported)
+                {
+                    foreach (var name in expected)
+                    {
+                        if (present.Contains(name))
+                            _driftReported.Remove(name);
+                        else if (_driftReported.Add(name))
+                            Log($"[!] Сверка: ожидаемого правила «{name}» нет в системе.");
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _resyncRunning, 0);
+            }
+        }
+
+        /// <summary>
+        /// Имена НАШИХ правил из вывода «show rule name=all». Метку поля («Rule Name:»,
+        /// «Имя правила:» …) не читаем — берём текст после первого двоеточия.
+        /// </summary>
+        private static HashSet<string> ParseOurRuleNames(string output)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string rawLine in output.Split('\n'))
             {
                 string line = rawLine.Trim();
                 int colon = line.IndexOf(':');
                 if (colon < 0 || colon == line.Length - 1) continue;
 
                 string value = line.Substring(colon + 1).Trim();
-
-                foreach (var serviceRule in new[] { RuleLocalSubnet, RuleBlockInternetV4, RuleBlockInternetV6 })
-                {
-                    if (value.Equals(serviceRule, StringComparison.OrdinalIgnoreCase))
-                        _appliedRules[serviceRule] = 0;
-                }
+                if (IsOurRuleName(value))
+                    set.Add(value);
             }
+
+            return set;
+        }
+
+        private static bool IsOurRuleName(string value)
+        {
+            if (LegacyRules.Contains(value, StringComparer.OrdinalIgnoreCase))
+                return false;
+
+            return value.StartsWith("YFW_", StringComparison.OrdinalIgnoreCase)
+                || (value.StartsWith("Block_", StringComparison.OrdinalIgnoreCase)
+                    && !value.StartsWith("Block_Internet", StringComparison.OrdinalIgnoreCase));
         }
     }
 }

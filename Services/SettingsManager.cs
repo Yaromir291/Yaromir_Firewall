@@ -19,11 +19,22 @@ namespace Yaromir_Firewall_FINAL1
 
         public string LastVersion { get; set; } = "";
 
+        /// <summary>
+        /// Версия, с которой приложение было закрыто в прошлый раз (пусто — первый запуск).
+        /// LastVersion перезаписывается текущей версией прямо в Load(), поэтому раньше
+        /// «а не обновились ли мы» определить было уже нельзя.
+        /// </summary>
+        [JsonIgnore]
+        public string PreviousVersion { get; private set; } = "";
+
+        /// <summary>true — первый запуск или версия изменилась с прошлого раза.</summary>
+        [JsonIgnore]
+        public bool VersionChanged { get; private set; } = true;
+
         public int Theme { get; set; } = 2;
         public bool IsRussian { get; set; } = true;
         public List<string> WhiteList { get; set; } = new List<string>();
         public List<string> BlackList { get; set; } = new List<string>();
-        public List<ProgramPortRule> ProgramPortRules { get; set; } = new List<ProgramPortRule>();
 
         /// <summary>
         /// Запускать вместе с Windows. По умолчанию true — чтобы у тех, кто обновится
@@ -118,6 +129,27 @@ namespace Yaromir_Firewall_FINAL1
         public static readonly string CurrentVersion =
             (System.Reflection.Assembly.GetExecutingAssembly().GetName().Version ?? new Version(2, 2, 0)).ToString(3);
 
+        /// <summary>
+        /// Читает язык интерфейса из settings.json БЕЗ побочных эффектов (Load() перезаписывает
+        /// файл и затирает LastVersion). Нужен процессу, который только перезапускается с
+        /// повышением прав: ему надо показать сообщение на нужном языке, но нельзя «съесть»
+        /// сведения о смене версии, которые понадобятся повышенной копии.
+        /// </summary>
+        public static bool PeekIsRussian()
+        {
+            try
+            {
+                string path = Path.Combine(_folder, "settings.json");
+                if (File.Exists(path))
+                {
+                    var data = JsonConvert.DeserializeObject<SettingsManager>(File.ReadAllText(path));
+                    if (data != null) return data.IsRussian;
+                }
+            }
+            catch { /* нет файла или он битый — язык по умолчанию */ }
+            return true;
+        }
+
         public void Load()
         {
             try
@@ -138,7 +170,6 @@ namespace Yaromir_Firewall_FINAL1
                             WhiteList = data.WhiteList ?? new List<string>();
                             BlackList = data.BlackList ?? new List<string>();
                             LastVersion = data.LastVersion ?? "";
-                            ProgramPortRules = data.ProgramPortRules ?? new List<ProgramPortRule>();
                             AutoStart = data.AutoStart;
                         }
                     }
@@ -147,6 +178,9 @@ namespace Yaromir_Firewall_FINAL1
                         AppLog.Error("Чтение settings.json", ex);
                     }
                 }
+
+                PreviousVersion = LastVersion;
+                VersionChanged = !string.Equals(PreviousVersion, CurrentVersion, StringComparison.OrdinalIgnoreCase);
 
                 LastVersion = CurrentVersion;
 

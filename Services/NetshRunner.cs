@@ -11,6 +11,29 @@ using System.Threading.Tasks;
 namespace Yaromir_Firewall_FINAL1
 {
     /// <summary>
+    /// Результат ОДНОЙ команды из пакета. Нужен, чтобы вызывающий код знал, какое именно
+    /// правило система приняла, а какое — нет (итоговый код пакета этого не говорит).
+    /// </summary>
+    public sealed class NetshCommandResult
+    {
+        public string Command { get; init; } = string.Empty;
+        public int ExitCode { get; init; }
+        public string Output { get; init; } = string.Empty;
+        public string Error { get; init; } = string.Empty;
+
+        public bool Success => ExitCode == 0;
+
+        public string FailText
+        {
+            get
+            {
+                string text = (string.IsNullOrWhiteSpace(Error) ? Output : Error).Trim();
+                return text.Length == 0 ? $"netsh вернул код {ExitCode}" : text;
+            }
+        }
+    }
+
+    /// <summary>
     /// Результат одного запуска netsh.exe.
     /// </summary>
     public sealed class NetshResult
@@ -19,6 +42,9 @@ namespace Yaromir_Firewall_FINAL1
         public string Output { get; init; } = string.Empty;
         public string Error { get; init; } = string.Empty;
         public IReadOnlyList<string> Commands { get; init; } = Array.Empty<string>();
+
+        /// <summary>Результаты команд по отдельности (в порядке выполнения; при сбое запуска может быть пусто).</summary>
+        public IReadOnlyList<NetshCommandResult> Items { get; init; } = Array.Empty<NetshCommandResult>();
 
         /// <summary>Человеческая метка пакета — попадает в лог, чтобы было понятно, ЧТО именно упало.</summary>
         public string Label { get; init; } = string.Empty;
@@ -166,6 +192,7 @@ namespace Yaromir_Firewall_FINAL1
             int exitCode = 0;
             var output = new StringBuilder();
             var error = new StringBuilder();
+            var items = new List<NetshCommandResult>();
 
             try
             {
@@ -175,6 +202,14 @@ namespace Yaromir_Firewall_FINAL1
 
                     if (one.ExitCode == -1)
                         return Finish(new NetshResult { ExitCode = -1, Error = "Не удалось запустить netsh.exe", Commands = list, Label = label, Tolerated = tolerateFailure });
+
+                    items.Add(new NetshCommandResult
+                    {
+                        Command = command,
+                        ExitCode = one.ExitCode,
+                        Output = one.Output,
+                        Error = one.Error
+                    });
 
                     if (one.Output.Length > 0) output.AppendLine(one.Output.TrimEnd());
                     if (one.Error.Length > 0) error.AppendLine(one.Error.TrimEnd());
@@ -191,6 +226,7 @@ namespace Yaromir_Firewall_FINAL1
                     Output = output.ToString(),
                     Error = error.ToString(),
                     Commands = list,
+                    Items = items,
                     Label = label,
                     Tolerated = tolerateFailure
                 });
@@ -202,6 +238,7 @@ namespace Yaromir_Firewall_FINAL1
                     ExitCode = -2,
                     Error = $"netsh не завершился за {budget.TotalSeconds:0} с — процесс убит",
                     Commands = list,
+                    Items = items,
                     Label = label,
                     Tolerated = tolerateFailure
                 });

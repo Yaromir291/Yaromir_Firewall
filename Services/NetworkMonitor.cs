@@ -25,6 +25,9 @@ namespace Yaromir_Firewall_FINAL1
 
         // Кэш PID -> имя процесса на 30 секунд. Без него каждые 3 секунды создавались
         // сотни объектов Process и ни один не освобождался — утечка дескрипторов.
+        // Записи умерших процессов удаляет PurgeDeadPids: раньше они не удалялись НИКОГДА
+        // (просроченная запись лишь перезаписывалась при следующем обращении к тому же PID),
+        // и за недели работы словарь разрастался вместе с числом когда-либо виденных процессов.
         private readonly System.Collections.Concurrent.ConcurrentDictionary<int, PidName> _pidNames =
             new System.Collections.Concurrent.ConcurrentDictionary<int, PidName>();
 
@@ -88,9 +91,9 @@ namespace Yaromir_Firewall_FINAL1
                 {
                     if (c.ProcessName == "Unknown" || c.Pid <= 4) continue;
 
-                    // Собственные запросы приложения (проверка лицензий, /health) не должны
+                    // Собственные запросы приложения (проверка обновлений на GitHub) не должны
                     // порождать диалог «разрешить подключение?» — иначе приложение спрашивало бы
-                    // разрешение у самого себя при каждой проверке статуса.
+                    // разрешение у самого себя.
                     if (FirewallService.IsOwnExecutable(c.ProcessName)) continue;
 
                     string exeName = c.ProcessName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
@@ -326,7 +329,39 @@ namespace Yaromir_Firewall_FINAL1
                 AppLog.Error("Чтение таблицы подключений", ex);
             }
 
+            PurgeDeadPids(result);
+
             return result;
+        }
+
+        /// <summary>
+        /// Удаляет из кэша PID, которых больше нет в таблице подключений (процесс завершился),
+        /// и просроченные записи. Вызывается после КАЖДОГО чтения таблицы (раз в 3 секунды).
+        /// Если таблицу прочитать не удалось (пусто) — ничего не трогаем: нечем сверяться.
+        /// </summary>
+        private void PurgeDeadPids(List<ConnectionInfo> current)
+        {
+            if (current.Count == 0)
+                return;
+
+            var alive = new HashSet<int>();
+            foreach (var c in current)
+                alive.Add(c.Pid);
+
+            var now = DateTime.UtcNow;
+            int removed = 0;
+
+            foreach (var entry in _pidNames)
+            {
+                if (!alive.Contains(entry.Key) || entry.Value.Expires <= now)
+                {
+                    if (_pidNames.TryRemove(entry.Key, out _))
+                        removed++;
+                }
+            }
+
+            if (removed > 0)
+                AppLog.Info($"Кэш PID: удалено записей завершённых процессов — {removed}, осталось — {_pidNames.Count}.");
         }
 
         /// <summary>
